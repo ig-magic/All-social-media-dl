@@ -34,6 +34,7 @@ Zero-login fetcher + downloader for YouTube, repo ke baaki services
 
 from __future__ import annotations
 
+import base64
 import http.cookiejar
 import json
 import logging
@@ -95,7 +96,7 @@ YT_WEB_UA = (
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 HANDLE_RE = re.compile(r"^@?[A-Za-z0-9._-]{3,30}$")
-PLAYLIST_ID_RE = re.compile(r"^(?:PL|UU|LL|FL|OL|RD|WL|UU)[A-Za-z0-9_-]{10,60}$")
+PLAYLIST_ID_RE = re.compile(r"^(?:PL|UU|LL|FL|OL|RD|WL)[A-Za-z0-9_-]{10,60}$")
 
 VIDEO_URL_PATTERNS = (
     r"(?:youtube\.com/watch\?(?:[^#\s]*&)?v=)([A-Za-z0-9_-]{11})",
@@ -112,6 +113,27 @@ CHANNEL_URL_PATTERNS = (
     r"youtube\.com/user/([A-Za-z0-9._-]{3,30})",
     r"youtube\.com/channel/(UC[A-Za-z0-9_-]{22})",
 )
+# Channel ke "Playlists" tab ka InnerTube browse params (YouTube har channel ke liye same rakhta hai)
+CHANNEL_PLAYLISTS_PARAMS = "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA"
+
+# cookies.txt auto-detect locations (env var set na ho to yahan dhoonda jata hai)
+COOKIE_AUTODETECT_PATHS = (
+    "cookies.txt",
+    "youtube_cookies.txt",
+    "yt_cookies.txt",
+    "www.youtube.com_cookies.txt",
+    "cookies/youtube.txt",
+    "cookies/cookies.txt",
+    "data/cookies.txt",
+)
+
+# bot-check par yt-dlp ke player-client combos (retry me use hote hain)
+PLAYER_CLIENT_FALLBACKS = (
+    "tv_simply,web_safari",
+    "android_vr,ios",
+    "mweb,web_embedded",
+)
+
 PLAYLIST_URL_PATTERNS = (
     r"[?&]list=([A-Za-z0-9_-]{12,60})",
     r"youtube\.com/playlist\?[^#\s]*list=([A-Za-z0-9_-]{12,60})",
@@ -258,6 +280,8 @@ class ChannelInfo:
     avatar_bytes: bytes = b""
     banner_url: str = ""
     banner_bytes: Optional[bytes] = None
+    playlists: List["PlaylistSummary"] = field(default_factory=list)
+    playlist_count: Optional[int] = None
 
     @property
     def url(self) -> str:
@@ -280,6 +304,28 @@ class VideoSummary:
     @property
     def url(self) -> str:
         return f"https://youtu.be/{self.video_id}"
+
+
+@dataclass
+class PlaylistSummary:
+    """Channel ke playlists tab ka ek card (kaun si playlist, kitne videos)."""
+    playlist_id: str
+    title: str = ""
+    video_count: Optional[int] = None
+    video_count_text: str = ""
+    thumbnail_url: str = ""
+    author: str = ""
+    is_podcast: bool = False
+
+    @property
+    def url(self) -> str:
+        return f"{YT_HOST}/playlist?list={self.playlist_id}"
+
+    @property
+    def count_text(self) -> str:
+        if self.video_count is not None:
+            return f"{self.video_count} videos"
+        return self.video_count_text or "?"
 
 
 @dataclass
@@ -561,6 +607,178 @@ def _meta_content(html: str, prop: str) -> str:
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Cookies helpers  (YT_COOKIES_FILE / YT_COOKIES(_B64) / --cookies-from-browser)
+# --------------------------------------------------------------------------- #
+def _cookies_from_browser_spec() -> Optional[Tuple[str, ...]]:
+    """
+    `YT_COOKIES_FROM_BROWSER=chrome` (ya `chrome:Default`, `firefox`) -> yt-dlp tuple.
+    VPS par browser nahi hoga, par local/desktop bot ke liye handy hai.
+    """
+    raw = (os.getenv("YT_COOKIES_FROM_BROWSER") or os.getenv("YT_COOKIES_BROWSER") or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(":") if p.strip()]
+    if not parts:
+        return None
+    return tuple(parts)
+
+
+def _cookies_text_to_file(text: str) -> str:
+    """Netscape cookies (env var me paste kiye hue) -> temp file, jisse yt-dlp padh sake."""
+    text = (text or "").strip()
+    if not text or "\t" not in text:
+        return ""
+    path = os.path.join(tempfile.gettempdir(), f"yt_cookies_{abs(hash(text)) % (10 ** 12)}.txt")
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) != len(text):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text if text.endswith("\n") else text + "\n")
+            os.chmod(path, 0o600)
+        return path
+    except Exception as exc:  # pragma: no cover
+        logger.warning("cookies temp file banayi nahi ja saki: %s", exc)
+        return ""
+
+
+_COOKIE_LAST_ERROR = ""
+
+
+def _resolve_cookies_file(explicit: Optional[str] = None) -> str:
+    """
+    cookies.txt ka path dhondta hai — priority:
+      1. explicit argument  2. env (YT_COOKIES_FILE / YOUTUBE_COOKIES_FILE / YTDLP_COOKIES)
+      3. env CONTENT (YT_COOKIES_B64 / YT_COOKIES / YOUTUBE_COOKIES -> temp file)
+      4. auto-detect (cwd aur module ke folder me cookies.txt / youtube_cookies.txt ...)
+    """
+    global _COOKIE_LAST_ERROR
+    candidate = (explicit or "").strip()
+    if not candidate:
+        for var in ("YT_COOKIES_FILE", "YOUTUBE_COOKIES_FILE", "YTDLP_COOKIES"):
+            candidate = (os.getenv(var) or "").strip()
+            if candidate:
+                break
+    if candidate:
+        candidate = os.path.expanduser(os.path.expandvars(candidate))
+        if os.path.isdir(candidate):  # galti se folder de diya
+            for rel in COOKIE_AUTODETECT_PATHS:
+                nested = os.path.join(candidate, rel)
+                if os.path.exists(nested):
+                    return os.path.abspath(nested)
+            return ""
+        if os.path.exists(candidate):
+            return os.path.abspath(candidate)
+        _COOKIE_LAST_ERROR = f"cookies file mili nahi: {candidate}"
+        logger.warning("YT cookies file mili nahi: %s (path check karein)", candidate)
+
+    # env me poora cookies.txt content (Heroku/Railway/Docker env style)
+    raw_b64 = (os.getenv("YT_COOKIES_B64") or "").strip()
+    if raw_b64:
+        try:
+            text = base64.b64decode(raw_b64).decode("utf-8", "ignore")
+        except Exception:
+            text = ""
+        made = _cookies_text_to_file(text)
+        if made:
+            return made
+    for var in ("YT_COOKIES", "YOUTUBE_COOKIES"):
+        val = (os.getenv(var) or "").strip()
+        if not val:
+            continue
+        made = _cookies_text_to_file(val) or _cookies_text_to_file(
+            base64.b64decode(val).decode("utf-8", "ignore") if not val.startswith("#") else ""
+        )
+        if made:
+            return made
+
+    # auto-detect
+    bases = [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
+    for base in bases:
+        for rel in COOKIE_AUTODETECT_PATHS:
+            path = os.path.join(base, rel)
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                logger.info("YouTube cookies auto-detect: %s", path)
+                return os.path.abspath(path)
+    return ""
+
+
+def _parse_cookie_file(path: str) -> Tuple[List[Any], int]:
+    """
+    Netscape cookies.txt -> (youtube/google cookies, expired count).
+    MozillaCookieJar parse fail ho to manual tab-split fallback (kaafi exporters
+    `#HttpOnly_` lines bina newline ke likhte hain).
+    """
+    if not path or not os.path.exists(path):
+        return [], 0
+    jar_cookies: List[Any] = []
+    try:
+        jar = http.cookiejar.MozillaCookieJar(path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        jar_cookies = list(jar)
+    except Exception:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                        continue
+                    line = line.replace("#HttpOnly_", "", 1)
+                    parts = line.split("\t")
+                    if len(parts) < 7:
+                        continue
+                    cookie = http.cookiejar.Cookie(
+                        version=0, name=parts[5], value=parts[6], port=None, port_specified=False,
+                        domain=parts[0], domain_specified=True, domain_initial_dot=parts[0].startswith("."),
+                        path=parts[2], path_specified=True, secure=parts[3].upper() == "TRUE",
+                        expires=int(parts[4]) if parts[4].isdigit() else None,
+                        discard=False, comment=None, comment_url=None, rest={}, rfc2109=False,
+                    )
+                    jar_cookies.append(cookie)
+        except Exception as exc:
+            logger.debug("cookies manual parse failed: %s", exc)
+            return [], 0
+    yt = [c for c in jar_cookies if "youtube" in (c.domain or "") or "google" in (c.domain or "")]
+    now = time.time()
+    expired = sum(1 for c in yt if c.expires and c.expires < now)
+    return yt, expired
+
+
+def _is_bot_error(message: str) -> bool:
+    """yt-dlp error message bata raha hai ki bot-check / login zaroori hai (retry ka fayda hai)."""
+    low = (message or "").lower()
+    needles = (
+        "sign in to confirm",
+        "not a bot",
+        "login required",
+        "please sign in",
+        "cookies",
+        "http error 403",
+        "403: forbidden",
+        "confirm you're not a bot",
+        "confirm your age",
+        "this video is only available to music premium",
+    )
+    return any(n in low for n in needles)
+
+
+def _cookies_header_from(yt_cookies: List[Any], names: Tuple[str, ...] = ()) -> str:
+    """Cookie list -> `a=b; c=d` header value (sirf zaroori cookies, value me ';' na ho)."""
+    pairs: List[str] = []
+    now = time.time()
+    for c in yt_cookies:
+        if c.expires and c.expires < now:
+            continue
+        if names and c.name not in names:
+            continue
+        val = str(c.value or "")
+        if not val or ";" in val or "\n" in val:
+            continue
+        pairs.append(f"{c.name}={val}")
+        if len(pairs) >= 40:
+            break
+    return "; ".join(pairs)
+
+
 class YouTubeService:
     """
     YouTube Video / Shorts / Channel / Playlist fetch + download (zero-login).
@@ -589,13 +807,11 @@ class YouTubeService:
             or os.getenv("HTTPS_PROXY")
             or None
         )
-        self.cookies_file = (
-            cookies_file
-            or os.getenv("YT_COOKIES_FILE")
-            or os.getenv("YOUTUBE_COOKIES")
-            or os.getenv("YTDLP_COOKIES")
-            or None
-        )
+        self.cookies_file = _resolve_cookies_file(cookies_file)
+        self.cookies_browser = _cookies_from_browser_spec()
+        self._cookie_header: Optional[str] = None
+        self._cookie_state: Optional[Dict[str, Any]] = None
+        self._last_ytdlp_error: str = ""
         self.player_clients = (
             player_clients
             or os.getenv("YT_PLAYER_CLIENTS")
@@ -615,11 +831,61 @@ class YouTubeService:
                 "ffmpeg nahi mila — sirf progressive (360p tak mp4) milega. "
                 "`apt install ffmpeg` karein to 720p/1080p/MP3 bhi chalega."
             )
+        ck = self.cookies_status()
+        if ck["usable"]:
+            logger.info(
+                "YouTube cookies ✅ %s (%d youtube cookies, %d expired)",
+                ck["source"], ck["youtube"], ck["expired"],
+            )
+        elif ck["source"] != "none":
+            logger.warning(
+                "YouTube cookies ⚠️ %s — usable nahi (%d youtube cookies, %d expired). "
+                "Browser se naye cookies.txt export karein.",
+                ck["source"], ck["youtube"], ck["expired"],
+            )
+        elif self.cookies_browser:
+            logger.info("YouTube cookies: browser se (%s)", ":".join(self.cookies_browser))
+        else:
+            logger.info(
+                "YouTube cookies nahi mile (optional). Bot-check aaye to "
+                "YT_COOKIES_FILE=/path/cookies.txt set karein."
+            )
 
     # ---------------------------------------------------------------- HTTP
-    @staticmethod
-    def _headers(referer: str = YT_HOST + "/") -> Dict[str, str]:
-        return {
+    def cookies_status(self) -> Dict[str, Any]:
+        """
+        Cookies ki asli halat (bot-check debug ke liye):
+        `{"source", "file_exists", "total", "youtube", "expired", "usable", "browser"}`.
+        """
+        if self._cookie_state is not None:
+            return dict(self._cookie_state)
+        path = self.cookies_file or ""
+        yt_cookies, expired = _parse_cookie_file(path)
+        usable = bool(yt_cookies) and (len(yt_cookies) - expired) > 0
+        state: Dict[str, Any] = {
+            "source": path or ("browser:" + ":".join(self.cookies_browser) if self.cookies_browser else "none"),
+            "file_exists": bool(path and os.path.exists(path)),
+            "total": len(yt_cookies),
+            "youtube": len(yt_cookies),
+            "expired": expired,
+            "usable": usable,
+            "browser": list(self.cookies_browser or ()),
+            "path": path,
+            "note": _COOKIE_LAST_ERROR,
+        }
+        if usable:
+            self._cookie_header = _cookies_header_from(yt_cookies)
+        self._cookie_state = state
+        return dict(state)
+
+    def refresh_cookies(self) -> Dict[str, Any]:
+        """Cookies file badalne ke baad (bot restart ke bina) dobara padhta hai."""
+        self._cookie_state = None
+        self._cookie_header = None
+        return self.cookies_status()
+
+    def _headers(self, referer: str = YT_HOST + "/") -> Dict[str, str]:
+        headers = {
             "User-Agent": YT_WEB_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
@@ -629,6 +895,9 @@ class YouTubeService:
             "Sec-Fetch-Site": "same-origin" if referer != YT_HOST + "/" else "none",
             "Upgrade-Insecure-Requests": "1",
         }
+        if self._cookie_header:
+            headers["Cookie"] = self._cookie_header
+        return headers
 
     @property
     def proxies(self) -> Optional[Dict[str, str]]:
@@ -636,6 +905,8 @@ class YouTubeService:
 
     def _get(self, url: str, *, tries: int = 3, referer: str = YT_HOST + "/"):
         """GET with curl_cffi impersonation + retries (403 par UA/fingerprint rotate)."""
+        if self._cookie_header is None and self._cookie_state is None:
+            self.cookies_status()
         impersonations = ("chrome", "chrome124", "safari17_0")
         last_error: Optional[Exception] = None
         for attempt in range(tries):
@@ -747,19 +1018,36 @@ class YouTubeService:
             "logger": _YdlSilentLogger(),
             "color": "no_color",
             "extractor_args": {
-                "youtube": {
-                    "player_client": [c.strip() for c in str(self.player_clients).split(",") if c.strip()],
-                }
+                "youtube": self._extractor_args(),
             },
         }
         if self.cookies_file and os.path.exists(self.cookies_file):
             opts["cookiefile"] = self.cookies_file
+        elif self.cookies_browser:
+            opts["cookiesfrombrowser"] = self.cookies_browser
         if self.proxy:
             opts["proxy"] = self.proxy
         if self.ffmpeg_path:
             opts["ffmpeg_location"] = self.ffmpeg_path
         opts.update(extra)
         return opts
+
+    def _extractor_args(self, client_override: Optional[str] = None) -> Dict[str, List[str]]:
+        """
+        yt-dlp ke `youtube` extractor args: player_client + optional po_token/visitor_data.
+        `YT_PO_TOKEN=web+XXXX` set karo to uske saath hi request jayegi (IP block bypass).
+        """
+        clients = client_override or self.player_clients
+        args: Dict[str, List[str]] = {
+            "player_client": [c.strip() for c in str(clients).split(",") if c.strip()],
+        }
+        po_token = (os.getenv("YT_PO_TOKEN") or "").strip()
+        if po_token:
+            args["po_token"] = [p.strip() for p in po_token.split(",") if p.strip()]
+        visitor = (os.getenv("YT_VISITOR_DATA") or "").strip() or self._visitor_data
+        if visitor:
+            args["visitor_data"] = [visitor]
+        return args
 
     def _ydl_info(self, url: str) -> Optional[Dict[str, Any]]:
         if not yt_dlp:
@@ -1152,10 +1440,23 @@ class YouTubeService:
         info = self.get_video(video_id, with_thumbnail=False)
 
         # ---- yt-dlp engine (merge + cookies + proxy)
+        self._last_ytdlp_error = ""
         if yt_dlp:
             result = self._download_with_ytdlp(info, quality, max_bytes, want_audio)
             if result is not None:
                 return result
+            # Sirf bot-check wale error par alternate player clients se retry
+            # ("format available nahi" par retry bekaar hai — direct HTTP fallback chalega)
+            if _is_bot_error(self._last_ytdlp_error):
+                for alt_clients in PLAYER_CLIENT_FALLBACKS:
+                    logger.info("yt-dlp retry (bot-check): player_client=%s", alt_clients)
+                    result = self._download_with_ytdlp(
+                        info, quality, max_bytes, want_audio, client_override=alt_clients
+                    )
+                    if result is not None:
+                        return result
+            else:
+                logger.debug("yt-dlp fail (non-block): %s", self._last_ytdlp_error[:160])
 
         # ---- direct HTTP fallback (progressive only)
         chosen = self._pick_format(info.formats, 0 if want_audio else QUALITY_HEIGHTS.get(quality.lower(), 720), want_audio)
@@ -1207,7 +1508,12 @@ class YouTubeService:
         )
 
     def _download_with_ytdlp(
-        self, info: VideoInfo, quality: str, max_bytes: int, want_audio: bool
+        self,
+        info: VideoInfo,
+        quality: str,
+        max_bytes: int,
+        want_audio: bool,
+        client_override: Optional[str] = None,
     ) -> Optional[DownloadResult]:
         if not yt_dlp:
             return None
@@ -1221,6 +1527,8 @@ class YouTubeService:
                 merge_output_format="mp4",
                 prefer_ffmpeg=True,
             )
+            if client_override:
+                opts["extractor_args"] = {"youtube": self._extractor_args(client_override)}
             if self._has_ffmpeg() and not want_audio:
                 # webm/mkv mila to Telegram ke liye mp4 me remux
                 opts["postprocessors"] = [
@@ -1274,6 +1582,7 @@ class YouTubeService:
             raise
         except Exception as exc:
             msg = str(exc)
+            self._last_ytdlp_error = msg
             logger.debug("yt-dlp download failed: %s", msg)
             if "Sign in to confirm" in msg or "bot" in msg.lower():
                 raise VideoBlockedError(self._blocked_message(info)) from None
@@ -1311,8 +1620,14 @@ class YouTubeService:
             return None
 
     # ------------------------------------------------------------- channel
-    def get_channel(self, raw_input: str) -> ChannelInfo:
-        """Channel ka profile (avatar 900px, subs, videos, country, joined) — zero login."""
+    def get_channel(
+        self,
+        raw_input: str,
+        *,
+        with_playlists: bool = True,
+        playlist_limit: int = 12,
+    ) -> ChannelInfo:
+        """Channel ka profile (avatar 900px, subs, videos, country, joined, playlists) — zero login."""
         kind, value = parse_youtube_input(raw_input)
         if kind in ("video", "shorts", "playlist"):
             raise InvalidYouTubeInputError("Ye channel link nahi hai. Channel ke liye `@handle` ya channel URL bhejein.")
@@ -1414,6 +1729,14 @@ class YouTubeService:
             except Exception:
                 info.banner_bytes = None
 
+        # ---- playlists tab (kaun si playlist hai + har playlist me kitne videos)
+        if with_playlists and info.channel_id:
+            try:
+                info.playlists = self._playlists_for_channel_id(info.channel_id, limit=playlist_limit)
+                info.playlist_count = len(info.playlists)
+            except Exception as exc:
+                logger.debug("channel playlists parse failed: %s", exc)
+
         if not info.title and not info.avatar_bytes:
             raise ChannelNotFoundError(f"YouTube par `{value}` ka channel data nahi mila.")
 
@@ -1468,6 +1791,157 @@ class YouTubeService:
             duration_text=duration_text,
             thumbnail_url=thumbnail or YT_THUMB_FALLBACK.format(vid=vid),
         )
+
+    @staticmethod
+    def _lockup_to_playlist(node: Dict[str, Any]) -> Optional[PlaylistSummary]:
+        """
+        `lockupViewModel` (channel ke Playlists tab) -> PlaylistSummary.
+        Video count thumbnail ke `thumbnailBadgeViewModel` badge me "13 videos" aata hai.
+        """
+        if not isinstance(node, dict):
+            return None
+        ctype = str(node.get("contentType") or "")
+        if "PLAYLIST" not in ctype and "PODCAST" not in ctype:
+            return None
+        pid = str(node.get("contentId") or "")
+        if not pid or not re.match(r"^[A-Za-z0-9_-]{10,60}$", pid):
+            return None
+
+        meta_vm = ((node.get("metadata") or {}).get("lockupMetadataViewModel")) or {}
+        title = _text(meta_vm.get("title"))
+
+        count_text = ""
+        count: Optional[int] = None
+        for badge in _find_all(node.get("contentImage") or {}, "thumbnailBadgeViewModel"):
+            txt = str((badge or {}).get("text") or "").strip()
+            m = re.search(r"([\d.,]+\s*[KMB]?)\s*(?:videos?|lectures?|episodes?|lessons?|songs?|vlogs?)", txt, re.I)
+            if m:
+                count_text = txt
+                count = _num(m.group(1))
+                break
+
+        thumbnail = ""
+        for sources in _find_all(node.get("contentImage") or {}, "sources"):
+            if isinstance(sources, list):
+                best = max(
+                    (src for src in sources if isinstance(src, dict)),
+                    key=lambda src: src.get("width") or 0,
+                    default=None,
+                )
+                if best and best.get("url"):
+                    thumbnail = str(best["url"])
+                    break
+
+        return PlaylistSummary(
+            playlist_id=pid,
+            title=title,
+            video_count=count,
+            video_count_text=count_text,
+            thumbnail_url=thumbnail,
+            is_podcast="PODCAST" in ctype,
+        )
+
+    def _channel_identity(self, raw_input: str) -> Tuple[str, str]:
+        """(channel_id, handle) — halka resolver (sirf channel page ka metadata padhta hai)."""
+        kind, value = parse_youtube_input(raw_input)
+        if kind in ("video", "shorts", "playlist"):
+            raise InvalidYouTubeInputError(
+                "Channel ka `@handle` ya channel URL bhejein (video/playlist link nahi)."
+            )
+        cache_key = f"cid:{value.lower()}"
+        cached = self._cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < self.cache_ttl:
+            return cached[1]
+
+        url = f"{YT_HOST}/{value}" if value.startswith("@") else f"{YT_HOST}/channel/{value}"
+        page = self._get(url)
+        if page.status_code == 404:
+            raise ChannelNotFoundError(f"YouTube par `{value}` naam ka channel nahi mila.")
+        html = page.text
+        data = _extract_initial_data(html) or {}
+        meta = ((data.get("metadata") or {}).get("channelMetadataRenderer")) or {}
+        cid = str(meta.get("externalId") or "")
+        if not cid:
+            m = re.search(r'"externalId":"(UC[A-Za-z0-9_-]{22})"', html) or re.search(
+                r"channel/(UC[A-Za-z0-9_-]{22})", html
+            )
+            cid = m.group(1) if m else ""
+        handle = value if value.startswith("@") else ""
+        vanity = str(meta.get("vanityChannelUrl") or "")
+        if "@" in vanity:
+            handle = "@" + vanity.rsplit("@", 1)[-1]
+        if not handle:
+            m = re.search(r'youtube\.com/(@[A-Za-z0-9._-]{3,30})', html)
+            handle = m.group(1) if m else ""
+        if not cid:
+            raise ChannelNotFoundError(f"`{value}` ka channel ID nahi mila.")
+        out = (cid, handle or value)
+        self._cache[cache_key] = (time.time(), out)
+        return out
+
+    def _playlists_for_channel_id(self, channel_id: str, limit: int = 12) -> List[PlaylistSummary]:
+        """Channel ke Playlists tab ko InnerTube browse se padhta hai."""
+        cache_key = f"chanpls:{channel_id}"
+        cached = self._cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < self.cache_ttl:
+            return cached[1]
+
+        data = self._innertube(
+            "browse", {"browseId": channel_id, "params": CHANNEL_PLAYLISTS_PARAMS}
+        )
+        out: List[PlaylistSummary] = []
+        for node in _find_all(data, "lockupViewModel"):
+            summary = self._lockup_to_playlist(node)
+            if summary is None:
+                continue
+            out.append(summary)
+            if len(out) >= limit:
+                break
+
+        # legacy fallback (kuch channels purane renderer par hote hain)
+        if not out:
+            for node in _find_all(data, "gridPlaylistRenderer"):
+                if not isinstance(node, dict):
+                    continue
+                pid = str(node.get("playlistId") or "")
+                if not re.match(r"^[A-Za-z0-9_-]{10,60}$", pid):
+                    continue
+                count_text = _text(node.get("videoCountText"))
+                thumbs = _find_all(node, "thumbnails")
+                thumb = ""
+                for group in thumbs:
+                    if isinstance(group, list) and group and isinstance(group[-1], dict):
+                        thumb = str(group[-1].get("url") or "")
+                out.append(
+                    PlaylistSummary(
+                        playlist_id=pid,
+                        title=_text(node.get("title")),
+                        video_count=_num(count_text) if count_text else None,
+                        video_count_text=count_text,
+                        thumbnail_url=thumb,
+                    )
+                )
+                if len(out) >= limit:
+                    break
+
+        self._cache[cache_key] = (time.time(), out)
+        return out
+
+    def get_channel_playlists(self, raw_input: str, limit: int = 12) -> List[PlaylistSummary]:
+        """
+        Channel ki saari playlists + har playlist me kitne videos hain.
+        Khali list mile to `YouTubeError` (channel ne koi playlist nahi banayi / tab hidden).
+        """
+        channel_id, handle = self._channel_identity(raw_input)
+        playlists = self._playlists_for_channel_id(channel_id, limit=limit)
+        if not playlists:
+            raise YouTubeError(
+                f"`{handle}` ke koi playlist nahi mile — channel ne abhi koi playlist nahi banayi "
+                "(ya playlists tab hidden hai)."
+            )
+        for pl in playlists:
+            pl.author = pl.author or handle
+        return playlists[:limit]
 
     def get_channel_videos(
         self, raw_input: str, limit: int = 10, tab: str = "videos"
@@ -1568,6 +2042,32 @@ class YouTubeService:
         data = _extract_initial_data(page.text) or {}
         meta = ((data.get("metadata") or {}).get("playlistMetadataRenderer")) or {}
         info = PlaylistInfo(playlist_id=value, title=_text(meta.get("title")))
+
+        # ---- header: "by NASA" (author) + "13 videos" (total, limit se zyada ho sakta hai)
+        header_vm = (((data.get("header") or {}).get("pageHeaderRenderer") or {}).get("content") or {}).get(
+            "pageHeaderViewModel"
+        ) or {}
+        info.title = info.title or _text(header_vm.get("title"))
+        for row_list in _find_all(header_vm.get("metadata") or {}, "metadataRows"):
+            for row in row_list or []:
+                for part in (row or {}).get("metadataParts") or []:
+                    part = part or {}
+                    txt = re.sub(r"\s+", " ", str((part.get("text") or {}).get("content") or "")).strip()
+                    avatar_txt = re.sub(
+                        r"\s+", " ",
+                        str((((part.get("avatarStack") or {}).get("avatarStackViewModel") or {}).get("text") or {}).get("content") or ""),
+                    ).strip()
+                    if not info.author:
+                        for candidate in (avatar_txt, txt):
+                            m = re.match(r"^by\s+(.+)$", candidate or "", re.I)
+                            if m:
+                                info.author = m.group(1).strip()
+                                break
+                    m = re.match(r"^([\d.,]+\s*[KMB]?)\s*videos?$", txt, re.I)
+                    if m and info.video_count is None:
+                        info.video_count = _num(m.group(1))
+        if not info.title:
+            info.title = _text(_find_first(data, "playlistHeaderRenderer"))
         for node in _find_all(data, "playlistVideoRenderer"):
             if not isinstance(node, dict):
                 continue
@@ -1592,7 +2092,9 @@ class YouTubeService:
                 info.videos.append(summary)
                 if len(info.videos) >= limit:
                     break
-        info.video_count = len(info.videos) or _num(_text(_find_first(data, "videoCountText")))
+        info.video_count = info.video_count or len(info.videos) or _num(
+            _text(_find_first(data, "videoCountText"))
+        )
         return info
 
     # --------------------------------------------------------------- utils
@@ -1623,13 +2125,36 @@ class YouTubeService:
         return f"{clean}.{ext.lstrip('.')}"
 
     def _blocked_message(self, info: "VideoInfo") -> str:
+        """
+        Bot-check ka message — cookies ki halat ke hisaab se exact next step batata hai
+        (user ko andaza na lagana pade ki cookies lage ya nahi).
+        """
         reason = (info.blocked_reason or "").strip()
-        base = (
-            "YouTube ne download block kar diya (bot-check).\n"
-            "Fix: browser se `cookies.txt` export kar ke `YT_COOKIES_FILE=/path/cookies.txt` "
-            "set karein, ya `YT_PROXY` (residential proxy) lagayein, ya `pip install -U yt-dlp` karein."
-        )
-        return f"{base}\nReason: {reason}" if reason else base
+        ck = self.cookies_status()
+        if ck["usable"]:
+            body = (
+                f"Cookies lage hue hain ({ck['youtube']} youtube cookies, {ck['expired']} expired) "
+                "par YouTube ne phir bhi block kiya.\n"
+                "Iska matlab: cookies purane/expire ho gaye hain, ya wo account flagged hai, ya IP blocked hai.\n"
+                "Fix: (1) browser me YouTube login kar ke naye `cookies.txt` export karein, "
+                "bot restart karein; (2) na ho to `YT_PROXY` (residential/mobile proxy) lagayein; "
+                "(3) `pip install -U yt-dlp`."
+            )
+        elif ck["source"] != "none":
+            body = (
+                f"Cookies file mili par usable nahi — {ck['youtube']} youtube cookies, {ck['expired']} expired.\n"
+                "Fix: browser (jo YouTube me login hai) se fresh `cookies.txt` export karein (Netscape format), "
+                "`YT_COOKIES_FILE=/path/cookies.txt` set karein aur bot restart karein."
+            )
+        else:
+            body = (
+                "Cookies nahi mile — isliye YouTube bot-check lag gaya.\n"
+                "Fix: browser se `cookies.txt` export karein (Netscape format) aur "
+                "`YT_COOKIES_FILE=/path/cookies.txt` set karke bot restart karein. "
+                "Ya `YT_PROXY` (residential proxy) lagayein."
+            )
+        base = f"YouTube ne download block kar diya (bot-check)\n{body}"
+        return f"{base}\nReason: {reason[:300]}" if reason else base
 
     def clear_cache(self) -> None:
         self._cache.clear()
@@ -1642,16 +2167,42 @@ def _main() -> None:  # pragma: no cover
     import argparse
 
     parser = argparse.ArgumentParser(description="YouTube service self-test")
-    parser.add_argument("target", help="video/shorts URL, video id, @handle, channel URL ya playlist")
+    parser.add_argument("target", nargs="?", default="", help="video/shorts URL, video id, @handle, channel URL ya playlist")
     parser.add_argument("--videos", type=int, default=0, help="channel ke latest N videos")
     parser.add_argument("--shorts", type=int, default=0, help="channel ke latest N shorts")
     parser.add_argument("--download", metavar="QUALITY", help="720 / 1080 / best / audio")
     parser.add_argument("--out", default="", help="output file path (download ke saath)")
     parser.add_argument("--json", action="store_true", help="raw JSON dump")
+    parser.add_argument("--playlists", type=int, default=0, help="channel ki N playlists (count ke saath)")
+    parser.add_argument("--cookies-check", action="store_true", help="cookies.txt status check karo (koi network call nahi)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if os.getenv("YT_DEBUG") else logging.WARNING)
     svc = YouTubeService()
+
+    if args.cookies_check or not args.target:
+        ck = svc.cookies_status()
+        print("🍪 Cookies status")
+        print(f"   source       : {ck['source']}")
+        print(f"   file exists  : {ck['file_exists']}")
+        print(f"   youtube ck   : {ck['youtube']} (expired: {ck['expired']})")
+        print(f"   usable       : {'✅ YES' if ck['usable'] else '❌ NO'}")
+        if ck.get("note"):
+            print(f"   note         : {ck['note']}")
+        if ck["browser"]:
+            print(f"   from browser : {':'.join(ck['browser'])}")
+        print(f"   ffmpeg       : {svc.ffmpeg_path or '❌ missing (apt install ffmpeg)'}")
+        try:
+            import yt_dlp as _y
+            print(f"   yt-dlp       : {_y.version.__version__}")
+        except Exception:
+            print("   yt-dlp       : ❌ missing (pip install -U yt-dlp)")
+        if not ck["usable"]:
+            print("   📌 Set: YT_COOKIES_FILE=/path/cookies.txt  (Netscape format)")
+            print("      ya: YT_COOKIES_FROM_BROWSER=chrome   (jahan browser available ho)")
+        if not args.target:
+            return
+
     kind, value = parse_youtube_input(args.target)
     print(f"→ input kind={kind} value={value}")
 
@@ -1701,6 +2252,11 @@ def _main() -> None:  # pragma: no cover
                     "videos": ch.video_count, "views": ch.view_count, "country": ch.country,
                     "joined": ch.joined_date, "verified": ch.is_verified,
                     "avatar_bytes": len(ch.avatar_bytes), "banner_bytes": len(ch.banner_bytes or b""),
+                    "playlist_count": ch.playlist_count,
+                    "playlists": [
+                        {"id": pl.playlist_id, "title": pl.title, "videos": pl.video_count}
+                        for pl in ch.playlists
+                    ],
                 }, indent=2, ensure_ascii=False))
         else:
             print(f"📺 {ch.title} ({ch.handle}) {'⭐' if ch.is_verified else ''}")
@@ -1708,6 +2264,14 @@ def _main() -> None:  # pragma: no cover
             print(f"   {ch.country} | {ch.joined_date} | avatar={len(ch.avatar_bytes)}B")
             if ch.description:
                 print(f"   {ch.description[:120]!r}")
+            if ch.playlists:
+                print(f"   📂 playlists: {len(ch.playlists)}")
+                for pl in ch.playlists[:12]:
+                    print(f"      • {pl.title[:46]:<46} {pl.count_text:>10}  ({pl.playlist_id})")
+        if args.playlists:
+            print(f"\n--- playlists ({args.playlists}) ---")
+            for pl in svc.get_channel_playlists(value, limit=args.playlists):
+                print(f"   📂 {pl.title[:50]:<50} {pl.count_text:>10}  ({pl.playlist_id})")
         for tab, n in (("videos", args.videos), ("shorts", args.shorts)):
             if n:
                 print(f"\n--- {tab} ({n}) ---")
@@ -1716,7 +2280,7 @@ def _main() -> None:  # pragma: no cover
         return
 
     pl = svc.get_playlist(value)
-    print(f"📃 {pl.title} — {len(pl.videos)} videos")
+    print(f"📃 {pl.title} — {pl.video_count or len(pl.videos)} videos" + (f" · by {pl.author}" if pl.author else ""))
     for v in pl.videos:
         print(f"   ▶ {v.video_id} {v.duration_text:>7} {v.title[:60]}")
 
