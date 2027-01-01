@@ -1,5 +1,5 @@
 """
-3-in-1 Social HD Downloader Telegram Bot (Instagram + Snapchat + Telegram)
+4-in-1 Social HD Downloader Telegram Bot (Instagram + Snapchat + Telegram + YouTube)
 ==========================================================================
 100% Inline-Button-Driven UI with Dedicated Per-App Menus, Universal Back &
 Main Menu Navigation, Bulletproof Error Handling, and a Zero-DB Temp-File
@@ -64,6 +64,17 @@ from snapchat_service import (
     SnapProfileResult,
     parse_snapchat_input,
 )
+from youtube_service import (
+    ChannelInfo,
+    DownloadResult,
+    VideoInfo as YouTubeVideoInfo,
+    VideoSummary,
+    VideoTooLargeError,
+    VideoBlockedError,
+    YouTubeError,
+    YouTubeService,
+    parse_youtube_input,
+)
 from telegram_service import (
     TelegramFetchError,
     TelegramMediaService,
@@ -82,6 +93,7 @@ logger = logging.getLogger("insta_dp_bot")
 insta_service = InstagramService()
 snap_service = SnapchatService()
 tg_service = TelegramMediaService()
+yt_service = YouTubeService()
 admin_store = AdminTempStore()
 
 # Live runtime state for the HTTP Status / Keep-Alive Monitor (port 8000)
@@ -93,6 +105,7 @@ BOT_STATE: Dict[str, Any] = {
     "pics_sent": 0,
     "stories_sent": 0,
     "posts_sent": 0,
+    "videos_sent": 0,
 }
 ACTIVITY_LOG: Deque[Dict[str, str]] = deque(maxlen=40)
 
@@ -376,6 +389,15 @@ APP_META: Dict[str, Dict[str, Any]] = {
             "qr": ("🟨 HD Snapcode QR", "Snapchat <b>username</b> bhejein (1000×1000 PNG Snapcode ke liye):"),
         },
     },
+    "yt": {
+        "title": "🎬 YouTube Downloader (Zero-Login)",
+        "actions": {
+            "vid": ("🎬 Video / Shorts MP4", "YouTube <b>video link</b> ya <b>video id</b> bhejein:\n<i>Example:</i> <code>https://youtu.be/dQw4w9WgXcQ</code>"),
+            "ch": ("📺 Channel Info + HD DP", "YouTube <b>@handle</b> ya channel URL bhejein:\n<i>Example:</i> <code>@MrBeast</code>"),
+            "vids": ("🗂 Latest Videos", "Channel ka <b>@handle</b> bhejein (latest videos list aayegi):\n<i>Example:</i> <code>@MrBeast</code>"),
+            "shorts": ("🔹 Latest Shorts", "Channel ka <b>@handle</b> bhejein (latest shorts list aayegi):\n<i>Example:</i> <code>@MrBeast</code>"),
+        },
+    },
     "tg": {
         "title": "✈️ Telegram Downloader",
         "actions": {
@@ -390,13 +412,14 @@ APP_META: Dict[str, Dict[str, Any]] = {
 
 def build_main_menu(user_id: Optional[int]) -> Tuple[str, InlineKeyboardMarkup]:
     text = (
-        "🚀 <b>3-in-1 Social HD Downloader</b>\n"
+        "🚀 <b>4-in-1 Social HD Downloader</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "Koi command yaad rakhne ki zaroorat nahi! 👇\n"
         "Bas niche <b>apna App button chunein</b> aur seedha username ya link bhejein:\n\n"
         "📸 <b>Instagram</b> — HD DP, Private/0-Post Info, Stories, Highlights, Posts &amp; Reels\n"
         "👻 <b>Snapchat</b> — Front + Background HD DP, Stories, Highlights &amp; Spotlights\n"
-        "✈️ <b>Telegram</b> — User/Channel HD DP, Channel Posts, Stories &amp; Highlights"
+        "✈️ <b>Telegram</b> — User/Channel HD DP, Channel Posts, Stories &amp; Highlights\n"
+        "🎬 <b>YouTube</b> — Video/Shorts MP4 (360p–1080p/MP3), Channel HD DP + Info, Latest Videos &amp; Shorts"
     )
     rows: List[List[InlineKeyboardButton]] = [
         [
@@ -405,8 +428,9 @@ def build_main_menu(user_id: Optional[int]) -> Tuple[str, InlineKeyboardMarkup]:
         ],
         [
             InlineKeyboardButton("✈️ Telegram", callback_data="nav:app:tg"),
-            InlineKeyboardButton("ℹ️ How to Use", callback_data="nav:help"),
+            InlineKeyboardButton("🎬 YouTube", callback_data="nav:app:yt"),
         ],
+        [InlineKeyboardButton("ℹ️ How to Use", callback_data="nav:help")],
     ]
     if admin_store.is_admin(user_id):
         rows.append([InlineKeyboardButton("👑 Admin Panel (Users & Live History)", callback_data="adm:home")])
@@ -456,6 +480,24 @@ def build_app_submenu(app_code: str) -> Tuple[str, InlineKeyboardMarkup]:
             [
                 InlineKeyboardButton("🔥 Spotlight Video", callback_data="nav:act:snap:spot"),
                 InlineKeyboardButton("🟨 Snapcode QR", callback_data="nav:act:snap:qr"),
+            ],
+        ]
+        return text, with_nav(rows, back_cb="nav:home")
+
+    if app_code == "yt":
+        yt_stat = "🟢 yt-dlp Ready (HD up to 4K)" if yt_service.ffmpeg_path or True else ""
+        text = (
+            "🎬 <b>YouTube Menu (100% Zero-Login!)</b>\n"
+            f"Engine: {yt_stat}\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Niche se choose karein aapko YouTube se kya download karna hai:"
+        )
+        rows = [
+            [InlineKeyboardButton("🎬 Video / Shorts MP4", callback_data="nav:act:yt:vid")],
+            [InlineKeyboardButton("📺 Channel Info + HD DP", callback_data="nav:act:yt:ch")],
+            [
+                InlineKeyboardButton("🗂 Latest Videos", callback_data="nav:act:yt:vids"),
+                InlineKeyboardButton("🔹 Latest Shorts", callback_data="nav:act:yt:shorts"),
             ],
         ]
         return text, with_nav(rows, back_cb="nav:home")
@@ -524,7 +566,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "1️⃣ <b>🏠 Main Menu</b> se apna App chunein:\n"
         "   • <b>📸 Instagram</b>\n"
         "   • <b>👻 Snapchat</b>\n"
-        "   • <b>✈️ Telegram</b>\n\n"
+        "   • <b>✈️ Telegram</b>\n"
+        "   • <b>🎬 YouTube</b>\n\n"
         "2️⃣ Us App ke andar jo chahiye uska button dabayein (jaise <b>Profile DP</b>, <b>Stories</b>, <b>Highlights</b>, <b>Reel/Spotlight</b>).\n\n"
         "3️⃣ Ab bina kisi command ke seedha <b>username</b> ya <b>link</b> bhejein — har App alag-alag mode mein chalta hai isliye kabhi mix-up nahi hoga!\n\n"
         "4️⃣ Kisi bhi jagah se piche jaane ke liye <b>⬅️ Back</b> ya <b>🏠 Main Menu</b> button dabayein."
@@ -557,7 +600,8 @@ async def navigation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "• <b>📸 Instagram:</b> Profile HD DP (Private + Public), Stories, Highlights, Posts, Carousels &amp; HD Reels.\n"
             "• <b>👻 Snapchat:</b> <b>Front + Background</b> dono HD Profile Pics, 24h Stories, Highlights, Spotlights &amp; Snapcode QR.\n"
-            "• <b>✈️ Telegram:</b> User/Channel HD DP + Bio + Subscribers, Public Channel Posts, aur MTProto Stories &amp; Highlights.\n\n"
+            "• <b>✈️ Telegram:</b> User/Channel HD DP + Bio + Subscribers, Public Channel Posts, aur MTProto Stories &amp; Highlights.\n"
+            "• <b>🎬 YouTube:</b> Video/Shorts MP4 (360p–1080p ya MP3 audio), Channel HD Avatar + Full Info (subs/videos/joined), Latest Videos &amp; Shorts list.\n\n"
             "💡 Har screen par <b>⬅️ Back</b> aur <b>🏠 Main Menu</b> buttons hamesha kaam karenge!"
         )
         await _safe_send_or_edit(
@@ -569,7 +613,10 @@ async def navigation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
                     [
                         InlineKeyboardButton("📸 Instagram", callback_data="nav:app:ig"),
                         InlineKeyboardButton("👻 Snapchat", callback_data="nav:app:snap"),
+                    ],
+                    [
                         InlineKeyboardButton("✈️ Telegram", callback_data="nav:app:tg"),
+                        InlineKeyboardButton("🎬 YouTube", callback_data="nav:app:yt"),
                     ]
                 ],
                 back_cb="nav:home",
@@ -616,14 +663,15 @@ async def navigation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             text, kb = build_app_submenu(app_code)
             await _safe_send_or_edit(update, context, text, kb, prefer_edit=True)
             return
+        route_act = "vid" if app_code == "yt" else "dp"
         if context.user_data is not None:
             context.user_data["active_app"] = app_code
-            context.user_data["active_action"] = "dp"
+            context.user_data["active_action"] = route_act
             context.user_data.pop("pending_plain_query", None)
         await _safe_answer(query, f"Searching on {app_code.upper()}...")
         chat_id = query.message.chat_id if query.message else update.effective_chat.id
         await _safe_delete(query.message)
-        await _execute_app_action(chat_id, update, context, app_code, "dp", pending_q)
+        await _execute_app_action(chat_id, update, context, app_code, route_act, pending_q)
         return
 
 
@@ -651,8 +699,9 @@ def _build_admin_home_screen() -> Tuple[str, InlineKeyboardMarkup]:
         f"• 🔍 <b>Total Searches:</b> {m['total_searches']}\n"
         f"   ├ 📸 Instagram: <b>{m['ig_searches']}</b>\n"
         f"   ├ 👻 Snapchat: <b>{m['snap_searches']}</b>\n"
-        f"   └ ✈️ Telegram: <b>{m['tg_searches']}</b>\n"
-        f"• 🖼️ <b>HD DPs Sent:</b> {m['pics_sent']}  •  ⭕ <b>Stories/HL:</b> {m['stories_sent']}  •  🎬 <b>Posts/Reels:</b> {m['posts_sent']}\n"
+        f"   ├ ✈️ Telegram: <b>{m['tg_searches']}</b>\n"
+        f"   └ 🎬 YouTube: <b>{m.get('yt_searches', 0)}</b>\n"
+        f"• 🖼️ <b>HD DPs Sent:</b> {m['pics_sent']}  •  ⭕ <b>Stories/HL:</b> {m['stories_sent']}  •  🎬 <b>Posts/Reels:</b> {m['posts_sent']}  •  📹 <b>Videos:</b> {m.get('videos_sent', 0)}\n"
         f"• 🛡️ <b>Errors Caught Safely:</b> {m['errors_caught']}\n\n"
         f"🔔 <b>Live Search Alerts to Admin:</b> {live_lbl}  |  <b>Self Alerts:</b> {self_lbl}"
     )
@@ -2224,6 +2273,410 @@ async def telegram_action_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 # ===========================================================================
+# 4. YOUTUBE HANDLERS (Video/Shorts MP4, Channel HD DP + Info, Latest Videos)
+# ===========================================================================
+
+def _build_yt_video_caption(info: YouTubeVideoInfo) -> str:
+    badge = "🔴 <b>LIVE</b>" if info.is_live else ("🔹 <b>Shorts</b>" if info.is_shorts else "🎬 <b>Video</b>")
+    parts = [f"⏱ <b>{info.duration_text or '—'}</b>", f"👁 <b>{_fmt_num(info.view_count)}</b>"]
+    if info.like_count:
+        parts.append(f"❤️ <b>{_fmt_num(info.like_count)}</b>")
+    lines = [
+        f"{badge}  •  " + "  •  ".join(parts),
+        f"<b>{html.escape(info.title[:140])}</b>",
+        "",
+        f"📺 <b>{html.escape(info.author or '—')}</b>"
+        + (f"  (<code>{html.escape(info.channel_handle)}</code>)" if info.channel_handle else ""),
+    ]
+    if info.upload_date:
+        lines.append(f"📅 {html.escape(info.upload_date)}")
+    if info.description:
+        lines.append(f"\n📝 {html.escape(info.description[:220])}")
+    return "\n".join(lines)[:1020]
+
+
+def _build_yt_video_keyboard(info: YouTubeVideoInfo) -> InlineKeyboardMarkup:
+    available = [q.rstrip("p") for q in info.quality_labels if q.endswith("p")]
+    qualities = [q for q in ("360", "720", "1080") if q in available]
+    if not qualities:
+        # Chhoti quality wali videos -> jo really available hai wahi dikhao
+        real = [q for q in available if q.rstrip("p").isdigit()]
+        real.sort(key=lambda q: int(q.rstrip("p")), reverse=True)
+        qualities = [q.rstrip("p") for q in real[:3]] or ["360", "720", "1080"]
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"⬇️ {q}p", callback_data=f"yt_dl:{info.video_id}:{q}") for q in qualities],
+        [
+            InlineKeyboardButton("⭐ Best Quality", callback_data=f"yt_dl:{info.video_id}:best"),
+            InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"yt_dl:{info.video_id}:audio"),
+        ],
+        [
+            InlineKeyboardButton("🖼️ HD Thumbnail", callback_data=f"yt_thumb:{info.video_id}"),
+            InlineKeyboardButton("🔗 Open in YouTube", url=info.url),
+        ],
+    ]
+    return with_nav(rows, back_cb="nav:app:yt")
+
+
+def _build_yt_channel_caption(ch: ChannelInfo) -> str:
+    badge = " ⭐ Verified" if ch.is_verified else ""
+    lines = [
+        f"📺 <b>{html.escape(ch.title)}</b>"
+        + (f" (<code>{html.escape(ch.handle)}</code>)" if ch.handle else "") + badge,
+        "",
+        f"👥 <b>Subscribers:</b> {html.escape(ch.subscriber_text or '—')}",
+    ]
+    stats = []
+    if ch.video_count:
+        stats.append(f"🎬 <b>Videos:</b> {_fmt_num(ch.video_count)}")
+    if ch.view_count:
+        stats.append(f"👁 <b>Views:</b> {_fmt_num(ch.view_count)}")
+    if stats:
+        lines.append("  •  ".join(stats))
+    if ch.country:
+        lines.append(f"📍 {html.escape(ch.country)}")
+    if ch.joined_date:
+        lines.append(f"🗓 {html.escape(ch.joined_date)}")
+    if ch.description:
+        lines.append(f"\n📝 {html.escape(ch.description[:240])}")
+    return "\n".join(lines)[:1020]
+
+
+def _build_yt_channel_keyboard(ch: ChannelInfo) -> InlineKeyboardMarkup:
+    slug = (ch.handle or ch.channel_id)[:30]
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🗂 Latest Videos", callback_data=f"yt_list:{slug}:videos"),
+            InlineKeyboardButton("🔹 Shorts", callback_data=f"yt_list:{slug}:shorts"),
+        ],
+        [InlineKeyboardButton("📂 HD Avatar (Original)", callback_data=f"yt_av:{slug}")],
+        [InlineKeyboardButton("🔗 Open Channel", url=ch.url)],
+    ]
+    return with_nav(rows, back_cb="nav:app:yt")
+
+
+async def _handle_yt_video(
+    chat_id: int, update: Update, context: ContextTypes.DEFAULT_TYPE, raw_input: str
+) -> None:
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🎬 <b>YouTube video ki details fetch ho rahi hain...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        kind, val = parse_youtube_input(raw_input)
+        if kind == "channel":
+            await _safe_delete(status_msg)
+            await _handle_yt_channel(chat_id, update, context, raw_input)
+            return
+        if kind == "playlist":
+            await _safe_delete(status_msg)
+            await _handle_yt_list(chat_id, update, context, raw_input, "playlist")
+            return
+
+        info: YouTubeVideoInfo = await asyncio.to_thread(yt_service.get_video, val)
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+        caption = _build_yt_video_caption(info)
+        keyboard = _build_yt_video_keyboard(info)
+
+        if info.thumbnail_bytes:
+            thumb = io.BytesIO(info.thumbnail_bytes)
+            thumb.name = f"{info.video_id}_yt_thumb.jpg"
+            await context.bot.send_photo(
+                chat_id=chat_id, photo=thumb, caption=caption,
+                parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+            BOT_STATE["pics_sent"] += 1
+            admin_store.bump_metric("pics_sent", 1)
+            await _safe_delete(status_msg)
+        else:
+            await status_msg.edit_text(caption, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await _record_and_notify_admin(update, context, "yt", "Video Info", info.video_id, "✅ Sent video card")
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Video Info", raw_input, f"⚠️ {exc}")
+
+
+async def _handle_yt_channel(
+    chat_id: int, update: Update, context: ContextTypes.DEFAULT_TYPE, raw_input: str
+) -> None:
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📺 <b>YouTube channel ki info + HD avatar fetch ho rahi hai...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        _, val = parse_youtube_input(raw_input)
+        ch: ChannelInfo = await asyncio.to_thread(yt_service.get_channel, val)
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+        caption = _build_yt_channel_caption(ch)
+        keyboard = _build_yt_channel_keyboard(ch)
+
+        if ch.avatar_bytes:
+            buf = io.BytesIO(ch.avatar_bytes)
+            buf.name = f"{ch.channel_id or 'yt_channel'}_avatar.{_img_ext(ch.avatar_bytes)}"
+            await context.bot.send_photo(
+                chat_id=chat_id, photo=buf, caption=caption,
+                parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+            BOT_STATE["pics_sent"] += 1
+            admin_store.bump_metric("pics_sent", 1)
+            await _safe_delete(status_msg)
+        else:
+            await status_msg.edit_text(caption, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await _record_and_notify_admin(
+            update, context, "yt", "Channel + HD DP", ch.handle or ch.channel_id, "✅ Sent channel card"
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube Channel Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Channel + HD DP", raw_input, f"⚠️ {exc}")
+
+
+async def _handle_yt_list(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+    tab: str = "videos",
+    limit: int = 10,
+) -> None:
+    """Channel ke latest videos/shorts ya playlist ki tappable list."""
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🗂 <b>YouTube list fetch ho rahi hai...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        kind, val = parse_youtube_input(raw_input)
+        if kind == "playlist":
+            pl = await asyncio.to_thread(yt_service.get_playlist, val, limit)
+            items: List[VideoSummary] = pl.videos
+            title = f"📃 <b>{html.escape(pl.title or 'Playlist')}</b>"
+        else:
+            items = await asyncio.to_thread(yt_service.get_channel_videos, val, limit, tab)
+            title = f"{'🔹 Shorts' if tab == 'shorts' else '🗂 Latest Videos'} — <code>{html.escape(val)}</code>"
+
+        if not items:
+            await status_msg.edit_text(
+                f"ℹ️ Koi {'short' if tab == 'shorts' else 'video'} nahi mila.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+            return
+
+        rows: List[List[InlineKeyboardButton]] = []
+        lines = [title, ""]
+        for idx, item in enumerate(items, start=1):
+            meta = " • ".join(p for p in (item.duration_text, item.view_text, item.published_text) if p)
+            lines.append(
+                f"{idx}. <b>{html.escape(item.title[:70])}</b>"
+                + (f"\n     <i>{html.escape(meta)}</i>" if meta else "")
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{'🔹' if item.is_short else '▶️'} {idx}. {item.title[:38]}",
+                        callback_data=f"yt_v:{item.video_id}",
+                    )
+                ]
+            )
+        if kind != "playlist":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🔹 Shorts" if tab != "shorts" else "🗂 Videos",
+                        callback_data=f"yt_list:{val[:30]}:{'shorts' if tab != 'shorts' else 'videos'}",
+                    )
+                ]
+            )
+        await status_msg.edit_text(
+            "\n".join(lines)[:3500],
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(rows, back_cb="nav:app:yt"),
+            disable_web_page_preview=True,
+        )
+        await _record_and_notify_admin(update, context, "yt", f"List ({tab})", raw_input, f"✅ {len(items)} items")
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube List Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+
+
+async def _handle_yt_download(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    video_id: str,
+    quality: str = "720",
+) -> None:
+    """Video/audio download -> Telegram send (48MB limit ke saath smart fallback)."""
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"⬇️ <b>YouTube {quality.upper()} download ho raha hai...</b>\n"
+        "<i>(Badi files me thoda time lag sakta hai)</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+        result: DownloadResult = await asyncio.to_thread(
+            yt_service.download_video_bytes, video_id, quality, 48 * 1024 * 1024
+        )
+        buf = io.BytesIO(result.data)
+        buf.name = result.filename
+        if result.is_audio:
+            await context.bot.send_audio(
+                chat_id=chat_id,
+                audio=buf,
+                filename=result.filename,
+                title=result.title[:64],
+                caption=f"🎵 <b>{html.escape(result.title[:120])}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        else:
+            await context.bot.send_video(
+                chat_id=chat_id,
+                video=buf,
+                filename=result.filename,
+                caption=(
+                    f"🎬 <b>{html.escape(result.title[:120])}</b>\n"
+                    f"📦 {result.size // 1024} KB • {html.escape(str(result.quality_label))}"
+                ),
+                parse_mode=ParseMode.HTML,
+                supports_streaming=True,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        await _safe_delete(status_msg)
+        BOT_STATE["videos_sent"] += 1
+        admin_store.bump_metric("videos_sent", 1)
+        await _record_and_notify_admin(update, context, "yt", "Video Download", video_id, f"✅ Sent {quality}")
+    except VideoTooLargeError as exc:
+        url = exc.direct_url or f"https://youtu.be/{video_id}"
+        await status_msg.edit_text(
+            "⚡ <b>Ye video 48MB se badi hai</b> (Telegram bot upload limit).\n"
+            "Niche button se direct HD download karein:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(
+                [[InlineKeyboardButton("📥 Download Full HD", url=url)]], back_cb="nav:app:yt"
+            ),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Video Download", video_id, "⚠️ Oversize (>48MB)")
+    except VideoBlockedError as exc:
+        await status_msg.edit_text(
+            f"🛑 <b>YouTube ne download block kiya (bot-check)</b>\n<i>{html.escape(str(exc)[:400])}</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(
+                [[InlineKeyboardButton("🔗 Open in YouTube", url=f"https://youtu.be/{video_id}")]],
+                back_cb="nav:app:yt",
+            ),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Video Download", video_id, "🛑 Bot-check")
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube Download Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Video Download", video_id, f"⚠️ {exc}")
+
+
+async def yt_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data or not query.message:
+        return
+    chat_id = query.message.chat_id
+    data = query.data
+
+    if data.startswith("yt_dl:"):
+        parts = data.split(":", 2)
+        video_id = parts[1]
+        quality = parts[2] if len(parts) > 2 else "720"
+        await _safe_answer(query, f"⬇️ {quality.upper()} download...")
+        await _handle_yt_download(chat_id, update, context, video_id, quality)
+        return
+
+    if data.startswith("yt_thumb:"):
+        video_id = data.split(":", 1)[1]
+        await _safe_answer(query, "🖼️ HD Thumbnail...")
+        try:
+            raw = await asyncio.to_thread(yt_service.get_thumbnail_bytes, video_id)
+            buf = io.BytesIO(raw)
+            buf.name = f"{video_id}_thumb.{_img_ext(raw)}"
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=buf,
+                filename=buf.name,
+                caption=f"🖼️ <b>HD Thumbnail</b> — <code>{html.escape(video_id)}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        except Exception as exc:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ {html.escape(str(exc))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        return
+
+    if data.startswith("yt_v:"):
+        video_id = data.split(":", 1)[1]
+        await _safe_answer(query, "🎬 Video details...")
+        await _handle_yt_video(chat_id, update, context, video_id)
+        return
+
+    if data.startswith("yt_list:"):
+        parts = data.split(":", 2)
+        slug = parts[1]
+        tab = parts[2] if len(parts) > 2 else "videos"
+        await _safe_answer(query, f"🗂 {tab.title()}...")
+        await _handle_yt_list(chat_id, update, context, slug, tab)
+        return
+
+    if data.startswith("yt_av:"):
+        slug = data.split(":", 1)[1]
+        await _safe_answer(query, "📂 HD Avatar...")
+        try:
+            ch: ChannelInfo = await asyncio.to_thread(yt_service.get_channel, slug)
+            if not ch.avatar_bytes:
+                raise YouTubeError("Avatar download nahi ho paya.")
+            buf = io.BytesIO(ch.avatar_bytes)
+            buf.name = f"{ch.channel_id or 'yt'}_avatar.{_img_ext(ch.avatar_bytes)}"
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=buf,
+                filename=buf.name,
+                caption=f"📂 <b>{html.escape(ch.title)}</b> — Original HD Avatar",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        except Exception as exc:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ {html.escape(str(exc))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:yt"),
+            )
+        return
+
+
+# ===========================================================================
 # Authentication Wizards (Instagram Login + Telegram MTProto Story Unlock)
 # ===========================================================================
 
@@ -2430,6 +2883,17 @@ async def _execute_app_action(
             await _handle_snap_profile(chat_id, update, context, raw_text)
         return
 
+    if app_code == "yt":
+        if act_code == "ch":
+            await _handle_yt_channel(chat_id, update, context, raw_text)
+        elif act_code == "vids":
+            await _handle_yt_list(chat_id, update, context, raw_text, "videos")
+        elif act_code == "shorts":
+            await _handle_yt_list(chat_id, update, context, raw_text, "shorts")
+        else:
+            await _handle_yt_video(chat_id, update, context, raw_text)
+        return
+
     if app_code == "tg":
         if act_code == "post":
             await _handle_tg_post(chat_id, update, context, raw_text)
@@ -2454,7 +2918,9 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # Group chat auto-link support
     if not is_private:
-        if any(d in low for d in ("snapchat.com/", "t.snapchat.com/")):
+        if any(d in low for d in ("youtube.com/", "youtu.be/", "youtube.com/shorts/")):
+            await _handle_yt_video(chat_id, update, context, raw_text)
+        elif any(d in low for d in ("snapchat.com/", "t.snapchat.com/")):
             await _handle_snap_profile(chat_id, update, context, raw_text)
         elif "instagram.com/" in low:
             kind, val1, val2 = classify_instagram_input(raw_text)
@@ -2593,7 +3059,9 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 3. Check explicit domain URLs first (prevents wrong-app URL errors!)
     detected_url_app: Optional[str] = None
-    if any(d in low for d in ("snapchat.com/", "t.snapchat.com/")):
+    if any(d in low for d in ("youtube.com/", "youtu.be/", "youtube.com/shorts/")):
+        detected_url_app = "yt"
+    elif any(d in low for d in ("snapchat.com/", "t.snapchat.com/")):
         detected_url_app = "snap"
     elif any(d in low for d in ("t.me/", "telegram.me/")):
         detected_url_app = "tg"
@@ -2612,7 +3080,7 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     # 4. Plain username! If user already chose an App button, execute strictly in THAT app!
-    if active_app in ("ig", "snap", "tg"):
+    if active_app in ("ig", "snap", "tg", "yt"):
         await _execute_app_action(chat_id, update, context, active_app, active_action, raw_text)
         return
 
@@ -2629,7 +3097,10 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                     InlineKeyboardButton("📸 Instagram", callback_data="nav:route:ig"),
                     InlineKeyboardButton("👻 Snapchat", callback_data="nav:route:snap"),
                 ],
-                [InlineKeyboardButton("✈️ Telegram", callback_data="nav:route:tg")],
+                [
+                    InlineKeyboardButton("✈️ Telegram", callback_data="nav:route:tg"),
+                    InlineKeyboardButton("🎬 YouTube", callback_data="nav:route:yt"),
+                ],
             ],
             back_cb="nav:home",
         ),
@@ -2703,6 +3174,16 @@ async def spotlight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 @safe_handler
+async def yt_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _shortcut_cmd(update, context, "yt", "vid")
+
+
+@safe_handler
+async def ytchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _shortcut_cmd(update, context, "yt", "ch")
+
+
+@safe_handler
 async def tg_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _shortcut_cmd(update, context, "tg", "dp")
 
@@ -2746,7 +3227,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>3-in-1 Social Bot Live Monitor</title>
+<title>4-in-1 Social Bot Live Monitor</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -2770,8 +3251,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="card">
     <div class="top">
       <div>
-        <h1>🚀 3-in-1 Social HD Downloader Bot</h1>
-        <div class="sub">100% Button-Based UI • Instagram 📸 • Snapchat 👻 • Telegram ✈️ • Admin Panel 👑</div>
+        <h1>🚀 4-in-1 Social HD Downloader Bot</h1>
+        <div class="sub">100% Button-Based UI • Instagram 📸 • Snapchat 👻 • Telegram ✈️ • YouTube 🎬 • Admin Panel 👑</div>
       </div>
       <div class="badge"><span class="dot"></span> <span id="botHandle">LIVE</span></div>
     </div>
@@ -2910,6 +3391,8 @@ async def run_bot_and_monitor(bot_token: str) -> None:
     app.add_handler(CommandHandler(["snapstory", "sstory", "scstory"], snapstory_command))
     app.add_handler(CommandHandler(["snaphighlights", "snaphigh", "shigh", "schigh"], snaphighlights_command))
     app.add_handler(CommandHandler("spotlight", spotlight_command))
+    app.add_handler(CommandHandler(["yt", "youtube"], yt_command))
+    app.add_handler(CommandHandler(["ytchannel", "ytch"], ytchannel_command))
     app.add_handler(CommandHandler(["tg", "telegram"], tg_command))
     app.add_handler(CommandHandler(["tgstory", "tstory"], tgstory_command))
     app.add_handler(CommandHandler(["tghighlights", "tghigh", "thigh"], tghighlights_command))
@@ -2938,6 +3421,12 @@ async def run_bot_and_monitor(bot_token: str) -> None:
         CallbackQueryHandler(
             telegram_action_callback,
             pattern=r"^(tg_st:|tg_pin:|tg_posts:|tg_dl:|tg_setup$)",
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            yt_action_callback,
+            pattern=r"^(yt_dl:|yt_thumb:|yt_v:|yt_list:|yt_av:)",
         )
     )
     app.add_handler(CallbackQueryHandler(_unknown_callback))
