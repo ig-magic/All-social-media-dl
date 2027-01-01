@@ -3,4 +3,4 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 instaloader>=4.16
 telethon>=1.36.0
-pip install curl_cffi
+curl_cffi
