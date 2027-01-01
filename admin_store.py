@@ -54,9 +54,11 @@ class AdminTempStore:
             "ig_searches": 0,
             "snap_searches": 0,
             "tg_searches": 0,
+            "yt_searches": 0,
             "pics_sent": 0,
             "stories_sent": 0,
             "posts_sent": 0,
+            "videos_sent": 0,
             "errors_caught": 0,
         }
         # uid_str -> user dict
@@ -136,6 +138,7 @@ class AdminTempStore:
                     "ig_count": 0,
                     "snap_count": 0,
                     "tg_count": 0,
+                    "yt_count": 0,
                     "searches": [],
                 }
                 self.users[uid] = u
@@ -171,6 +174,7 @@ class AdminTempStore:
             "ig": "📸 Instagram",
             "snap": "👻 Snapchat",
             "tg": "✈️ Telegram",
+            "yt": "🎬 YouTube",
         }.get(app_norm, app_code)
 
         entry = {
@@ -193,6 +197,8 @@ class AdminTempStore:
                 self.metrics["snap_searches"] += 1
             elif app_norm == "tg":
                 self.metrics["tg_searches"] += 1
+            elif app_norm == "yt":
+                self.metrics["yt_searches"] += 1
 
             u = self.users.get(uid)
             if not u:
@@ -207,6 +213,7 @@ class AdminTempStore:
                     "ig_count": 0,
                     "snap_count": 0,
                     "tg_count": 0,
+                    "yt_count": 0,
                     "searches": [],
                 }
                 self.users[uid] = u
@@ -221,6 +228,8 @@ class AdminTempStore:
                 u["snap_count"] = int(u.get("snap_count", 0)) + 1
             elif app_norm == "tg":
                 u["tg_count"] = int(u.get("tg_count", 0)) + 1
+            elif app_norm == "yt":
+                u["yt_count"] = int(u.get("yt_count", 0)) + 1
 
             u_searches: List[Dict[str, Any]] = u.setdefault("searches", [])
             u_searches.insert(0, entry)
