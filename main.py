@@ -67,6 +67,8 @@ from snapchat_service import (
 from youtube_service import (
     ChannelInfo,
     DownloadResult,
+    PlaylistInfo,
+    PlaylistSummary,
     VideoInfo as YouTubeVideoInfo,
     VideoSummary,
     VideoTooLargeError,
@@ -396,6 +398,7 @@ APP_META: Dict[str, Dict[str, Any]] = {
             "ch": ("📺 Channel Info + HD DP", "YouTube <b>@handle</b> ya channel URL bhejein:\n<i>Example:</i> <code>@MrBeast</code>"),
             "vids": ("🗂 Latest Videos", "Channel ka <b>@handle</b> bhejein (latest videos list aayegi):\n<i>Example:</i> <code>@MrBeast</code>"),
             "shorts": ("🔹 Latest Shorts", "Channel ka <b>@handle</b> bhejein (latest shorts list aayegi):\n<i>Example:</i> <code>@MrBeast</code>"),
+            "pls": ("📂 Channel Playlists", "Channel ka <b>@handle</b> bhejein (saari playlists + har playlist me kitne videos):\n<i>Example:</i> <code>@NASA</code>"),
         },
     },
     "tg": {
@@ -499,6 +502,7 @@ def build_app_submenu(app_code: str) -> Tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton("🗂 Latest Videos", callback_data="nav:act:yt:vids"),
                 InlineKeyboardButton("🔹 Latest Shorts", callback_data="nav:act:yt:shorts"),
             ],
+            [InlineKeyboardButton("📂 Channel Playlists (+ video count)", callback_data="nav:act:yt:pls")],
         ]
         return text, with_nav(rows, back_cb="nav:home")
 
@@ -2336,6 +2340,9 @@ def _build_yt_channel_caption(ch: ChannelInfo) -> str:
         lines.append(f"📍 {html.escape(ch.country)}")
     if ch.joined_date:
         lines.append(f"🗓 {html.escape(ch.joined_date)}")
+    if ch.playlists:
+        top = ", ".join(f"{p.title[:22]} ({p.count_text})" for p in ch.playlists[:3])
+        lines.append(f"📂 <b>Playlists:</b> {len(ch.playlists)}  <i>({html.escape(top)})</i>")
     if ch.description:
         lines.append(f"\n📝 {html.escape(ch.description[:240])}")
     return "\n".join(lines)[:1020]
@@ -2348,7 +2355,13 @@ def _build_yt_channel_keyboard(ch: ChannelInfo) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🗂 Latest Videos", callback_data=f"yt_list:{slug}:videos"),
             InlineKeyboardButton("🔹 Shorts", callback_data=f"yt_list:{slug}:shorts"),
         ],
-        [InlineKeyboardButton("📂 HD Avatar (Original)", callback_data=f"yt_av:{slug}")],
+        [
+            InlineKeyboardButton(
+                f"📂 Playlists ({ch.playlist_count or len(ch.playlists) or 0})",
+                callback_data=f"yt_pls:{slug}",
+            ),
+            InlineKeyboardButton("📂 HD Avatar", callback_data=f"yt_av:{slug}"),
+        ],
         [InlineKeyboardButton("🔗 Open Channel", url=ch.url)],
     ]
     return with_nav(rows, back_cb="nav:app:yt")
@@ -2443,6 +2456,123 @@ async def _handle_yt_channel(
         await _record_and_notify_admin(update, context, "yt", "Channel + HD DP", raw_input, f"⚠️ {exc}")
 
 
+async def _handle_yt_playlists(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+    limit: int = 12,
+) -> None:
+    """Channel ki saari playlists — naam + kitne videos hain."""
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📂 <b>Playlists fetch ho rahi hain...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        _, val = parse_youtube_input(raw_input)
+        playlists: List[PlaylistSummary] = await asyncio.to_thread(
+            yt_service.get_channel_playlists, val, limit
+        )
+        lines = [f"📂 <b>{html.escape(val)}</b> — {len(playlists)} playlists", ""]
+        rows: List[List[InlineKeyboardButton]] = []
+        for idx, pl in enumerate(playlists, start=1):
+            lines.append(
+                f"{idx}. <b>{html.escape(pl.title[:60])}</b>\n     📦 {html.escape(pl.count_text)}"
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{'🎙' if pl.is_podcast else '📂'} {idx}. {pl.title[:30]} ({pl.count_text})",
+                        callback_data=f"yt_pl:{pl.playlist_id}",
+                    )
+                ]
+            )
+        rows.append(
+            [InlineKeyboardButton("🗂 Latest Videos", callback_data=f"yt_list:{val[:30]}:videos")]
+        )
+        await status_msg.edit_text(
+            "\n".join(lines)[:3500],
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(rows, back_cb=f"yt_list:{val[:30]}:videos"),
+            disable_web_page_preview=True,
+        )
+        await _record_and_notify_admin(
+            update, context, "yt", "Channel Playlists", raw_input, f"✅ {len(playlists)} playlists"
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube Playlists Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Channel Playlists", raw_input, f"⚠️ {exc}")
+
+
+async def _handle_yt_playlist(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    playlist_id: str,
+    limit: int = 10,
+) -> None:
+    """Ek playlist ka card: title, author, poora video count + videos ki list."""
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📃 <b>Playlist load ho rahi hai...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
+        pl: PlaylistInfo = await asyncio.to_thread(yt_service.get_playlist, playlist_url, limit)
+        head = [f"📃 <b>{html.escape(pl.title or 'Playlist')}</b>"]
+        meta = " • ".join(
+            p for p in (
+                (f"by {pl.author}" if pl.author else ""),
+                (f"📦 {pl.video_count} videos" if pl.video_count else ""),
+            ) if p
+        )
+        if meta:
+            head.append(f"<i>{html.escape(meta)}</i>")
+        head.append("")
+        rows: List[List[InlineKeyboardButton]] = []
+        for idx, item in enumerate(pl.videos, start=1):
+            head.append(
+                f"{idx}. <b>{html.escape(item.title[:70])}</b>"
+                + (f"\n     <i>{html.escape(item.duration_text)}</i>" if item.duration_text else "")
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"▶️ {idx}. {item.title[:38]}",
+                        callback_data=f"yt_v:{item.video_id}",
+                    )
+                ]
+            )
+        rows.append([InlineKeyboardButton("🔗 Open Playlist", url=playlist_url)])
+        await status_msg.edit_text(
+            "\n".join(head)[:3500],
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(rows, back_cb="nav:app:yt"),
+            disable_web_page_preview=True,
+        )
+        await _record_and_notify_admin(
+            update, context, "yt", "Playlist", playlist_id,
+            f"✅ {len(pl.videos)}/{pl.video_count or len(pl.videos)} videos",
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>YouTube Playlist Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:yt"),
+        )
+        await _record_and_notify_admin(update, context, "yt", "Playlist", playlist_id, f"⚠️ {exc}")
+
+
 async def _handle_yt_list(
     chat_id: int,
     update: Update,
@@ -2462,7 +2592,15 @@ async def _handle_yt_list(
         if kind == "playlist":
             pl = await asyncio.to_thread(yt_service.get_playlist, val, limit)
             items: List[VideoSummary] = pl.videos
+            meta_line = " • ".join(
+                p for p in (
+                    (f"by {pl.author}" if pl.author else ""),
+                    (f"📦 {pl.video_count} videos" if pl.video_count else ""),
+                ) if p
+            )
             title = f"📃 <b>{html.escape(pl.title or 'Playlist')}</b>"
+            if meta_line:
+                title += f"\n<i>{html.escape(meta_line)}</i>"
         else:
             items = await asyncio.to_thread(yt_service.get_channel_videos, val, limit, tab)
             title = f"{'🔹 Shorts' if tab == 'shorts' else '🗂 Latest Videos'} — <code>{html.escape(val)}</code>"
@@ -2639,6 +2777,18 @@ async def yt_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         video_id = data.split(":", 1)[1]
         await _safe_answer(query, "🎬 Video details...")
         await _handle_yt_video(chat_id, update, context, video_id)
+        return
+
+    if data.startswith("yt_pls:"):
+        slug = data.split(":", 1)[1]
+        await _safe_answer(query, "📂 Playlists...")
+        await _handle_yt_playlists(chat_id, update, context, slug)
+        return
+
+    if data.startswith("yt_pl:"):
+        playlist_id = data.split(":", 1)[1]
+        await _safe_answer(query, "📃 Playlist...")
+        await _handle_yt_playlist(chat_id, update, context, playlist_id)
         return
 
     if data.startswith("yt_list:"):
@@ -2890,6 +3040,8 @@ async def _execute_app_action(
             await _handle_yt_list(chat_id, update, context, raw_text, "videos")
         elif act_code == "shorts":
             await _handle_yt_list(chat_id, update, context, raw_text, "shorts")
+        elif act_code == "pls":
+            await _handle_yt_playlists(chat_id, update, context, raw_text)
         else:
             await _handle_yt_video(chat_id, update, context, raw_text)
         return
@@ -3184,6 +3336,53 @@ async def ytchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 @safe_handler
+async def ytstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only: cookies / ffmpeg / yt-dlp ka live status (bot-check debug ke liye)."""
+    uid = update.effective_user.id if update.effective_user else None
+    if not admin_store.is_admin(uid):
+        await _safe_send_or_edit(
+            update, context,
+            "⛔ <b>Access Denied:</b> Ye command sirf Bot Admin ke liye hai.",
+            with_nav([], back_cb="nav:home"),
+            prefer_edit=False,
+        )
+        return
+
+    ck = yt_service.refresh_cookies()
+    try:
+        import yt_dlp as _ytdlp
+
+        ytdlp_ver = _ytdlp.version.__version__
+    except Exception:
+        ytdlp_ver = "❌ missing (pip install -U yt-dlp)"
+    lines = [
+        "🎬 <b>YouTube Engine Status</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🍪 <b>Cookies:</b> {'✅ usable' if ck['usable'] else '❌ nahi'}",
+        f"   └ {html.escape(str(ck['source']))}",
+        f"   └ youtube cookies: {ck['youtube']} (expired: {ck['expired']})",
+    ]
+    if ck.get("note"):
+        lines.append(f"   └ ⚠️ {html.escape(str(ck['note']))}")
+    lines += [
+        f"🎞 <b>ffmpeg:</b> {('✅ ' + html.escape(yt_service.ffmpeg_path)) if yt_service.ffmpeg_path else '❌ missing (HD/MP3 nahi banega)'}",
+        f"⚙️ <b>yt-dlp:</b> {html.escape(str(ytdlp_ver))}",
+        f"🌐 <b>Proxy:</b> {html.escape(yt_service.proxy) if yt_service.proxy else '—'}",
+        "",
+        "Cookies lagane ke 3 tareeke (koi ek):",
+        "1️⃣ <code>YT_COOKIES_FILE=/path/cookies.txt</code>",
+        "2️⃣ <code>YT_COOKIES_FROM_BROWSER=chrome</code> (browser wale server par)",
+        "3️⃣ <code>YT_COOKIES_B64=...</code> (cookies.txt ka base64, env me paste)",
+        "",
+        "cookies.txt browser extension se export karein (Netscape format) — jo browser "
+        "YouTube me login hai uska. Phir bot restart karein.",
+    ]
+    await _safe_send_or_edit(
+        update, context, "\n".join(lines), with_nav([], back_cb="nav:home"), prefer_edit=False
+    )
+
+
+@safe_handler
 async def tg_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _shortcut_cmd(update, context, "tg", "dp")
 
@@ -3393,6 +3592,7 @@ async def run_bot_and_monitor(bot_token: str) -> None:
     app.add_handler(CommandHandler("spotlight", spotlight_command))
     app.add_handler(CommandHandler(["yt", "youtube"], yt_command))
     app.add_handler(CommandHandler(["ytchannel", "ytch"], ytchannel_command))
+    app.add_handler(CommandHandler(["ytstatus", "ytengine"], ytstatus_command))
     app.add_handler(CommandHandler(["tg", "telegram"], tg_command))
     app.add_handler(CommandHandler(["tgstory", "tstory"], tgstory_command))
     app.add_handler(CommandHandler(["tghighlights", "tghigh", "thigh"], tghighlights_command))
@@ -3426,7 +3626,7 @@ async def run_bot_and_monitor(bot_token: str) -> None:
     app.add_handler(
         CallbackQueryHandler(
             yt_action_callback,
-            pattern=r"^(yt_dl:|yt_thumb:|yt_v:|yt_list:|yt_av:)",
+            pattern=r"^(yt_dl:|yt_thumb:|yt_v:|yt_list:|yt_av:|yt_pls:|yt_pl:)",
         )
     )
     app.add_handler(CallbackQueryHandler(_unknown_callback))
