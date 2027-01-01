@@ -220,12 +220,19 @@ class VideoInfo:
 
     @property
     def quality_labels(self) -> List[str]:
-        """UI buttons ke liye unique quality labels (jaise 360p, 720p, 1080p)."""
-        out: List[str] = []
-        for f in self.formats:
-            if f.has_video and f.quality_label and f.quality_label not in out:
-                out.append(f.quality_label)
-        return out
+        """
+        UI buttons ke liye standard unique labels (360p / 720p / 1080p ...).
+        Height se banate hain kyunki YouTube ke raw labels `2160p60`, `3840x2160`
+        jaise aate hain jo button/quality match ke liye theek nahi.
+        """
+        heights = sorted(
+            {int(f.height) for f in self.formats if f.has_video and f.height},
+            reverse=True,
+        )
+        standard = [h for h in heights if h in (2160, 1440, 1080, 720, 480, 360, 240, 144)]
+        if not standard:  # unusual heights -> unke labels hi dikha do
+            return [f.quality_label for f in self.formats if f.has_video and f.quality_label][:6]
+        return [f"{h}p" for h in standard]
 
     def as_media_item(self) -> MediaItem:
         """Thumbnail ko repo ke MediaItem shape me (albums/backup ke liye)."""
@@ -603,6 +610,11 @@ class YouTubeService:
             logger.warning(
                 "yt-dlp installed nahi hai — downloads limited rahenge. `pip install yt-dlp` karein."
             )
+        if not self.ffmpeg_path:
+            logger.warning(
+                "ffmpeg nahi mila — sirf progressive (360p tak mp4) milega. "
+                "`apt install ffmpeg` karein to 720p/1080p/MP3 bhi chalega."
+            )
 
     # ---------------------------------------------------------------- HTTP
     @staticmethod
@@ -791,7 +803,18 @@ class YouTubeService:
                     has_audio=has_audio,
                     filesize=f.get("filesize") or f.get("filesize_approx"),
                     url=str(f.get("url") or ""),
-                    mime_type=str(f.get("mime_type") or f"video/{f.get('ext') or 'mp4'}"),
+                    mime_type=str(
+                        f.get("mime_type")
+                        or (
+                            (
+                                "audio/mp4"
+                                if (f.get("ext") or "m4a") in ("m4a", "mp4")
+                                else f"audio/{(f.get('ext') or 'm4a')}"
+                            )
+                            if not has_video
+                            else f"video/{(f.get('ext') or 'mp4')}"
+                        )
+                    ),
                 )
             )
         # quality sort: video-only aur progressive dono height ke hisaab se
@@ -1079,10 +1102,14 @@ class YouTubeService:
                 f"bv*[height<={max_h}][ext=mp4]+ba[ext=m4a]/"
                 f"bv*[height<={max_h}]+ba/b[height<={max_h}]/b"
             )
-        # ffmpeg nahi hai -> sirf progressive (audio+video muxed)
+        # ffmpeg nahi hai -> sirf progressive (audio+video muxed), mp4 preferred
         if max_h is None:
-            return "b[ext=mp4]/b"
-        return f"b[height<={max_h}][ext=mp4]/b[height<={max_h}]/b[ext=mp4]/b"
+            return "b[ext=mp4]/b[ext=m4a]/b"
+        return (
+            f"b[height<={max_h}][ext=mp4]/"
+            f"b[ext=mp4][height<={max_h}]/"
+            f"b[height<={max_h}]/b[ext=mp4]/b"
+        )
 
     @staticmethod
     def _pick_format(formats: List[VideoFormat], max_height: Optional[int], audio_only: bool = False) -> Optional[VideoFormat]:
@@ -1100,7 +1127,11 @@ class YouTubeService:
             pool = limited or pool
         if not pool:
             return None
-        pool.sort(key=lambda f: (f.height or 0, f.filesize or 0), reverse=True)
+        ext_rank = {"mp4": 2, "m4a": 2, "3gp": 1, "webm": 0}
+        pool.sort(
+            key=lambda f: (f.height or 0, ext_rank.get((f.ext or "").lower(), 1), f.filesize or 0),
+            reverse=True,
+        )
         return pool[0]
 
     # ------------------------------------------------------------- download
@@ -1188,7 +1219,13 @@ class YouTubeService:
                 format=selector,
                 outtmpl=outtmpl,
                 merge_output_format="mp4",
+                prefer_ffmpeg=True,
             )
+            if self._has_ffmpeg() and not want_audio:
+                # webm/mkv mila to Telegram ke liye mp4 me remux
+                opts["postprocessors"] = [
+                    {"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"},
+                ]
             if want_audio and self._has_ffmpeg():
                 opts.update({"postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]})
             with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[union-attr]
@@ -1226,7 +1263,12 @@ class YouTubeService:
                 title=str(result.get("title") or info.title),
                 quality_label=str(result.get("format_note") or result.get("format") or quality),
                 is_audio=want_audio,
-                mime_type="audio/mpeg" if ext == "mp3" else f"video/{ext}",
+                mime_type=(
+                    "audio/mpeg" if ext == "mp3"
+                    else "audio/mp4" if ext in ("m4a", "mp4")
+                    else "audio/webm" if ext in ("webm", "weba", "opus")
+                    else f"video/{ext}"
+                ),
             )
         except VideoTooLargeError:
             raise
