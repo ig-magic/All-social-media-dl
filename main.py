@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -408,6 +409,9 @@ APP_META: Dict[str, Dict[str, Any]] = {
             "post": ("📢 Channel Post Media", "Public Telegram <b>Post link</b> ya <b>Channel username</b> bhejein:\n<i>Example:</i> <code>https://t.me/telegram/459</code> ya <code>telegram</code>"),
             "story": ("⭕ Active TG Stories", "Telegram <b>username</b> ya Story link (<code>t.me/user/s/1</code>) bhejein:\n<i>Example:</i> <code>durov</code>"),
             "hl": ("📌 Pinned Highlights", "Telegram <b>username</b> bhejein jiske Pinned Highlights chahiye:\n<i>Example:</i> <code>durov</code>"),
+            "stats": ("📊 Channel Stats + Info", "Public <b>channel username</b> bhejein (subscribers, photos, videos, files, links):\n<i>Example:</i> <code>telegram</code>"),
+            "search": ("🔎 Channel Post Search", "<b>channel</b> aur <b>keyword</b> dono bhejein (space se alag):\n<i>Example:</i> <code>telegram stickers</code>"),
+            "bulk": ("📥 Bulk Media (last posts)", "<b>channel</b> bhejein (last 5 posts ka saara photo/video ek saath):\n<i>Example:</i> <code>telegram</code> ya <code>telegram 8</code>"),
         },
     },
 }
@@ -525,6 +529,11 @@ def build_app_submenu(app_code: str) -> Tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton("⭕ Active TG Stories", callback_data="nav:act:tg:story"),
             InlineKeyboardButton("📌 Pinned Highlights", callback_data="nav:act:tg:hl"),
         ],
+        [
+            InlineKeyboardButton("📊 Channel Stats", callback_data="nav:act:tg:stats"),
+            InlineKeyboardButton("🔎 Post Search", callback_data="nav:act:tg:search"),
+        ],
+        [InlineKeyboardButton("📥 Bulk Media (last 5 posts)", callback_data="nav:act:tg:bulk")],
         [InlineKeyboardButton("🔑 Unlock TG Stories & Highlights", callback_data="tg_setup")],
     ]
     return text, with_nav(rows, back_cb="nav:home")
@@ -604,7 +613,7 @@ async def navigation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "• <b>📸 Instagram:</b> Profile HD DP (Private + Public), Stories, Highlights, Posts, Carousels &amp; HD Reels.\n"
             "• <b>👻 Snapchat:</b> <b>Front + Background</b> dono HD Profile Pics, 24h Stories, Highlights, Spotlights &amp; Snapcode QR.\n"
-            "• <b>✈️ Telegram:</b> User/Channel HD DP + Bio + Subscribers, Public Channel Posts, aur MTProto Stories &amp; Highlights.\n"
+            "• <b>✈️ Telegram:</b> User/Channel HD DP + Bio + Subscribers, Channel <b>Stats</b> (photos/videos/files/links), Public Posts, <b>Post Search</b> (keyword), <b>Bulk Media</b> (last 5 posts), aur MTProto Stories &amp; Highlights.\n"
             "• <b>🎬 YouTube:</b> Video/Shorts MP4 (360p–1080p ya MP3 audio), Channel HD Avatar + Full Info (subs/videos/joined), Latest Videos &amp; Shorts list.\n\n"
             "💡 Har screen par <b>⬅️ Back</b> aur <b>🏠 Main Menu</b> buttons hamesha kaam karenge!"
         )
@@ -1785,8 +1794,21 @@ async def _handle_snap_highlights(
             cb = f"sc_hli:{uname[:26]}:{hl.index}:0"
             if len(cb.encode("utf-8")) <= 64:
                 rows.append([InlineKeyboardButton(f"✨ {hl.title[:26]} ({len(hl.snaps)} snaps)", callback_data=cb)])
+        # 📥 Send All — saari highlights ek saath
+        total_snaps = sum(len(h.snaps) for h in prof.highlights)
+        cb_all = f"sc_hlall:{uname[:26]}"
+        if len(cb_all.encode("utf-8")) <= 64:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📥 Send All Highlights ({len(prof.highlights)} • {total_snaps} snaps)",
+                        callback_data=cb_all,
+                    )
+                ]
+            )
         await wait_m.edit_text(
-            f"✨ <b>@{html.escape(uname)} — Snapchat Highlights ({len(prof.highlights)})</b>\nTap karke Highlight snaps download karein:",
+            f"✨ <b>@{html.escape(uname)} — Snapchat Highlights ({len(prof.highlights)})</b>\n"
+            "Tap karke ek Highlight download karein, ya <b>📥 Send All</b> se saari highlights ek saath lein:",
             parse_mode=ParseMode.HTML,
             reply_markup=with_nav(rows, back_cb="nav:app:snap"),
         )
@@ -1886,6 +1908,101 @@ async def _handle_snap_qr(
     await _record_and_notify_admin(update, context, "snap", "Snapcode QR", f"@{uname}", "✅ Sent Snapcode")
 
 
+async def _handle_snap_highlights_all(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+    max_snaps: int = 60,
+) -> None:
+    """📥 Send All — user ki saari Highlights ke snaps ek saath (per-highlight caption ke saath)."""
+    BOT_STATE["messages_handled"] += 1
+    wait_m = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📥 <b>Saari Highlights download ho rahi hain...</b>\n<i>(Thoda time lag sakta hai)</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        _, val = parse_snapchat_input(raw_input)
+        prof = await asyncio.to_thread(snap_service.get_profile, val)
+        uname = prof.username
+        if not prof.highlights:
+            await wait_m.edit_text(
+                f"ℹ️ <b>@{html.escape(uname)}</b> ke profile par koi Public Highlight nahi hai.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:snap"),
+            )
+            return
+
+        total = 0
+        hl_count = 0
+        for hl_idx, hl in enumerate(prof.highlights):
+            if total >= max_snaps:
+                break
+            remaining = max_snaps - total
+            snaps = hl.snaps[:remaining]
+            if not snaps:
+                continue
+            hl_count += 1
+            try:
+                await wait_m.edit_text(
+                    f"📥 <b>@{html.escape(uname)}</b> — Highlight {hl_count}/{len(prof.highlights)}\n"
+                    f"<i>{html.escape(hl.title)} ({len(snaps)} snaps)</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+            sent = await _send_media_items(
+                chat_id=chat_id,
+                context=context,
+                items=snaps,
+                caption_html=(
+                    f"✨ <b>@{html.escape(uname)}</b> — {html.escape(hl.title)} "
+                    f"({hl_count}/{len(prof.highlights)})"
+                ),
+                reply_markup=with_nav(
+                    [[InlineKeyboardButton("✨ All Highlights", callback_data=f"sc_hl:{uname[:28]}")]],
+                    back_cb="nav:app:snap",
+                ),
+                file_prefix=f"snap_{uname}_all{hl_idx}",
+                back_cb="nav:app:snap",
+            )
+            total += max(1, sent)
+            BOT_STATE["stories_sent"] += max(1, sent)
+            admin_store.bump_metric("stories_sent", max(1, sent))
+
+        await _safe_delete(wait_m)
+        note = (
+            f"📥 <b>All Highlights sent!</b>\n"
+            f"✨ Highlights: <b>{hl_count}</b>  •  🖼 Snaps: <b>{total}</b>"
+        )
+        if total >= max_snaps:
+            note += f"\n<i>(Limit: {max_snaps} snaps per request — baaki ke liye alag se tap karein)</i>"
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=note,
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(
+                [[InlineKeyboardButton("✨ Highlights List", callback_data=f"sc_hl:{uname[:28]}")]],
+                back_cb="nav:app:snap",
+            ),
+        )
+        await _record_and_notify_admin(
+            update, context, "snap", "All Highlights", f"@{uname}", f"✅ {hl_count} HL / {total} snaps"
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        try:
+            await wait_m.edit_text(
+                f"⚠️ <b>Snapchat Highlights Error:</b> {html.escape(str(exc))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=with_nav([], back_cb="nav:app:snap"),
+            )
+        except Exception:
+            pass
+        await _record_and_notify_admin(update, context, "snap", "All Highlights", raw_input, f"⚠️ {exc}")
+
+
 @safe_handler
 async def snapchat_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -1978,6 +2095,12 @@ async def snapchat_action_callback(update: Update, context: ContextTypes.DEFAULT
         BOT_STATE["stories_sent"] += max(1, sent)
         admin_store.bump_metric("stories_sent", max(1, sent))
         await _record_and_notify_admin(update, context, "snap", f"Highlight ({hl.title})", f"@{uname}", f"✅ Sent {len(chunk)} snaps")
+        return
+
+    if data.startswith("sc_hlall:"):
+        uname = data.split(":", 1)[1]
+        await _safe_answer(query, "📥 Saari Highlights download ho rahi hain...")
+        await _handle_snap_highlights_all(chat_id, update, context, uname)
         return
 
     if data.startswith("sc_sp:"):
@@ -2077,7 +2200,18 @@ async def _handle_tg_profile(
             ]
         ]
         if prof.is_channel_or_group:
-            rows.append([InlineKeyboardButton("📢 Latest Channel Media", callback_data=f"tg_posts:{u}")])
+            rows.append(
+                [
+                    InlineKeyboardButton("📢 Latest Posts", callback_data=f"tg_posts:{u}"),
+                    InlineKeyboardButton("📊 Channel Stats", callback_data=f"tg_stats:{u}"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("📥 Bulk Media", callback_data=f"tg_bulk:{u}:5"),
+                    InlineKeyboardButton("🔎 Search Posts", callback_data=f"tg_sea:{u}"),
+                ]
+            )
         rows.append([InlineKeyboardButton("🔗 Open in Telegram", url=f"https://t.me/{prof.username}")])
         kb = with_nav(rows, back_cb="nav:app:tg")
 
@@ -2243,6 +2377,243 @@ async def _handle_tg_stories(
         await _record_and_notify_admin(update, context, "tg", action_lbl, f"@{uname}", f"⚠️ {exc}")
 
 
+def _split_tg_channel_query(raw_text: str) -> Tuple[str, str]:
+    """`@telegram stickers` -> ('telegram', 'stickers') ; `telegram` -> ('telegram', '')."""
+    text = (raw_text or "").strip()
+    if text.startswith("/"):
+        parts = text.split(maxsplit=1)
+        text = parts[1].strip() if len(parts) > 1 else ""
+    tokens = text.split()
+    if not tokens:
+        raise TelegramFetchError("Channel username ya post link bhejein!")
+    first = tokens[0]
+    # link ho to usme se username nikaal lo
+    if "t.me/" in first or "telegram.me/" in first:
+        kind, val, _ = classify_telegram_input(first)
+        first = val
+    rest = " ".join(tokens[1:]).strip()
+    return first.lstrip("@").lower(), rest
+
+
+async def _handle_tg_channel_info(
+    chat_id: int, update: Update, context: ContextTypes.DEFAULT_TYPE, raw_input: str
+) -> None:
+    """📊 Public channel ke saare stats: subscribers, photos, videos, files, links + bio + HD DP."""
+    BOT_STATE["messages_handled"] += 1
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📊 <b>Channel stats fetch ho rahe hain...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        channel, _ = _split_tg_channel_query(raw_input)
+        info = await asyncio.to_thread(tg_service.get_channel_info, channel)
+        lines = [
+            f"📊 <b>{html.escape(info.title)}</b> (<code>@{html.escape(info.username)}</code>)"
+            + (" ☑️ Verified" if info.is_verified else ""),
+        ]
+        if info.subscriber_text:
+            lines.append(f"👥 <b>{html.escape(info.subscriber_text)}</b>")
+        labels = {
+            "subscribers": "👥 Subscribers",
+            "members": "👥 Members",
+            "online": "🟢 Online",
+            "photos": "🖼 Photos",
+            "videos": "🎬 Videos",
+            "files": "📄 Files",
+            "links": "🔗 Links",
+        }
+        stats = [
+            f"{labels.get(k, k.title())}: <b>{html.escape(v)}</b>"
+            for k, v in info.counts.items()
+            if not (k in ("subscribers", "members") and info.subscriber_text)
+        ]
+        if stats:
+            lines.append("  •  ".join(stats))
+        if info.description:
+            lines.append(f"\n📝 {html.escape(info.description[:400])}")
+        if info.preview_text:
+            lines.append(f"\n<i>{html.escape(info.preview_text[:120])}</i>")
+
+        u = info.username[:26]
+        rows = [
+            [
+                InlineKeyboardButton("📢 Recent Posts", callback_data=f"tg_posts:{u}"),
+                InlineKeyboardButton("📥 Bulk Media", callback_data=f"tg_bulk:{u}:5"),
+            ],
+            [InlineKeyboardButton("🔎 Search Posts (keyword bhejein)", callback_data=f"tg_sea:{u}")],
+            [InlineKeyboardButton("🔗 Open Channel", url=info.url)],
+        ]
+        kb = with_nav(rows, back_cb="nav:app:tg")
+        if info.avatar_bytes:
+            buf = io.BytesIO(info.avatar_bytes)
+            buf.name = f"{info.username}_tg_channel.jpg"
+            await context.bot.send_photo(
+                chat_id=chat_id, photo=buf, caption="\n".join(lines)[:1020],
+                parse_mode=ParseMode.HTML, reply_markup=kb,
+            )
+            BOT_STATE["pics_sent"] += 1
+            admin_store.bump_metric("pics_sent", 1)
+            await _safe_delete(status_msg)
+        else:
+            await status_msg.edit_text(
+                "\n".join(lines)[:3500], parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+        await _record_and_notify_admin(
+            update, context, "tg", "Channel Stats", f"@{channel}", "✅ Sent stats"
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>Telegram Channel Stats Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
+        await _record_and_notify_admin(update, context, "tg", "Channel Stats", raw_input, f"⚠️ {exc}")
+
+
+async def _handle_tg_search(
+    chat_id: int, update: Update, context: ContextTypes.DEFAULT_TYPE, raw_input: str
+) -> None:
+    """🔎 Public channel ke andar keyword se post search (`t.me/s/<ch>?q=`)."""
+    BOT_STATE["messages_handled"] += 1
+    try:
+        channel, query = _split_tg_channel_query(raw_input)
+    except Exception as exc:
+        await context.bot.send_message(
+            chat_id=chat_id, text=f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
+        return
+
+    if not query:
+        # sirf channel diya -> uske recent posts dikha do (search ke liye hint ke saath)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🔎 <b>@{html.escape(channel)}</b> ke andar search karne ke liye "
+                "<b>keyword</b> bhi bhejein.\n"
+                f"<i>Example:</i> <code>{html.escape(channel)} stickers</code>\n\n"
+                "Tab tak ye rahe recent posts:"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        await _handle_tg_post(chat_id, update, context, channel)
+        return
+
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"🔎 <b>@{html.escape(channel)}</b> me <b>{html.escape(query)}</b> search ho raha hai...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        title, posts = await asyncio.to_thread(
+            tg_service.search_channel_posts, channel, query, 10
+        )
+        rows: List[List[InlineKeyboardButton]] = []
+        lines = [
+            f"🔎 <b>{html.escape(title)}</b> me <b>{html.escape(query)}</b> — {len(posts)} results",
+            "",
+        ]
+        for idx, p in enumerate(posts, start=1):
+            meta = " • ".join(x for x in (p.date_text, f"👁 {p.views}" if p.views else "") if x)
+            lines.append(
+                f"{idx}. {p.icon} <b>{html.escape(p.snippet[:70])}</b>"
+                + (f"\n     <i>{html.escape(meta)}</i>" if meta else "")
+            )
+            cb = f"tg_dl:{channel[:24]}:{p.post_id}"
+            if len(cb.encode("utf-8")) <= 64:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{p.icon} #{p.post_id} — {p.snippet[:30]}", callback_data=cb
+                        )
+                    ]
+                )
+        await status_msg.edit_text(
+            "\n".join(lines)[:3500],
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(rows, back_cb="nav:app:tg"),
+            disable_web_page_preview=True,
+        )
+        await _record_and_notify_admin(
+            update, context, "tg", "Post Search", f"@{channel} · {query}", f"✅ {len(posts)} results"
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>Telegram Search Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
+        await _record_and_notify_admin(update, context, "tg", "Post Search", raw_input, f"⚠️ {exc}")
+
+
+async def _handle_tg_bulk(
+    chat_id: int,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+    default_limit: int = 5,
+) -> None:
+    """📥 Bulk: channel ke last N media posts ka saara photo/video ek saath."""
+    BOT_STATE["messages_handled"] += 1
+    try:
+        channel, rest = _split_tg_channel_query(raw_input)
+    except Exception as exc:
+        await context.bot.send_message(
+            chat_id=chat_id, text=f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
+        return
+
+    limit = default_limit
+    num_m = re.search(r"\b(\d{1,2})\b", rest or "")
+    if num_m:
+        limit = max(1, min(int(num_m.group(1)), 10))
+
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"📥 <b>@{html.escape(channel)}</b> ke last <b>{limit}</b> posts ka media aa raha hai...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        bulk = await asyncio.to_thread(tg_service.download_channel_posts, channel, limit, )
+        items = bulk.items[:20]
+        sent = await _send_media_items(
+            chat_id=chat_id,
+            context=context,
+            items=items,
+            caption_html=(
+                f"📥 <b>@{html.escape(channel)}</b> — Bulk Media\n"
+                f"📢 Posts: <b>{bulk.posts_with_media}/{bulk.posts_checked}</b>  •  "
+                f"🖼 Media: <b>{len(bulk.items)}</b>"
+                + ("\n<i>(first 20 media bheje gaye)</i>" if len(bulk.items) > 20 else "")
+            ),
+            reply_markup=with_nav(
+                [[InlineKeyboardButton("📊 Channel Stats", callback_data=f"tg_stats:{channel[:24]}")]],
+                back_cb="nav:app:tg",
+            ),
+            file_prefix=f"tg_bulk_{channel}",
+            back_cb="nav:app:tg",
+        )
+        await _safe_delete(status_msg)
+        BOT_STATE["posts_sent"] += max(1, sent)
+        admin_store.bump_metric("posts_sent", max(1, sent))
+        await _record_and_notify_admin(
+            update, context, "tg", "Bulk Download", f"@{channel}",
+            f"✅ {sent} media / {bulk.posts_with_media} posts",
+        )
+    except Exception as exc:
+        admin_store.bump_metric("errors_caught", 1)
+        await status_msg.edit_text(
+            f"⚠️ <b>Telegram Bulk Error:</b> {html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
+        await _record_and_notify_admin(update, context, "tg", "Bulk Download", raw_input, f"⚠️ {exc}")
+
+
 @safe_handler
 async def telegram_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -2260,6 +2631,56 @@ async def telegram_action_callback(update: Update, context: ContextTypes.DEFAULT
         ch = data.split(":", 1)[1]
         await _safe_answer(query, f"📢 @{ch} Posts...")
         await _handle_tg_post(chat_id, update, context, ch)
+        return
+
+    if data.startswith("tg_stats:"):
+        ch = data.split(":", 1)[1]
+        await _safe_answer(query, f"📊 @{ch} Stats...")
+        await _handle_tg_channel_info(chat_id, update, context, ch)
+        return
+
+    if data.startswith("tg_bulk:"):
+        parts = data.split(":")
+        ch = parts[1]
+        limit = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 5
+        await _safe_answer(query, "📥 Bulk media download...")
+        await _handle_tg_bulk(chat_id, update, context, f"{ch} {limit}", default_limit=limit)
+        return
+
+    if data.startswith("tg_sea:"):
+        ch = data.split(":", 1)[1]
+        await _safe_answer(query, "🔎 Keyword bhejein...")
+        if context.user_data is not None:
+            context.user_data["active_app"] = "tg"
+            context.user_data["active_action"] = "search"
+            context.user_data["pending_plain_query"] = None
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🔎 <b>@{html.escape(ch)}</b> me search karne ke liye <b>keyword</b> bhejein:\n"
+                f"<i>Example:</i> <code>{html.escape(ch)} stickers</code>"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav(
+                [[InlineKeyboardButton("📊 Channel Stats", callback_data=f"tg_stats:{ch[:24]}")]],
+                back_cb="nav:app:tg",
+            ),
+        )
+        return
+
+    if data == "tg_logout":
+        await _safe_answer(query, "🚪 MTProto logout...")
+        removed = await tg_service.logout_mtproto()
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "🚪 <b>Tg MTProto logout ho gaya.</b>\n"
+                + ("Session files delete: ✅" if removed else "Session files delete: —")
+                + "\n<i>Zero-login features (DP, posts, search, bulk) waise hi chalte rahenge.</i>"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=with_nav([], back_cb="nav:app:tg"),
+        )
         return
 
     if data.startswith("tg_dl:"):
@@ -3053,6 +3474,12 @@ async def _execute_app_action(
             await _handle_tg_stories(chat_id, update, context, raw_text, is_pinned=False)
         elif act_code == "hl":
             await _handle_tg_stories(chat_id, update, context, raw_text, is_pinned=True)
+        elif act_code == "stats":
+            await _handle_tg_channel_info(chat_id, update, context, raw_text)
+        elif act_code == "search":
+            await _handle_tg_search(chat_id, update, context, raw_text)
+        elif act_code == "bulk":
+            await _handle_tg_bulk(chat_id, update, context, raw_text)
         else:
             await _handle_tg_profile(chat_id, update, context, raw_text)
         return
@@ -3398,6 +3825,44 @@ async def tghighlights_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 @safe_handler
+async def tgstats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _shortcut_cmd(update, context, "tg", "stats")
+
+
+@safe_handler
+async def tgsearch_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _shortcut_cmd(update, context, "tg", "search")
+
+
+@safe_handler
+async def tgbulk_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _shortcut_cmd(update, context, "tg", "bulk")
+
+
+@safe_handler
+async def tglogout_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """MTProto session logout (stories/highlights band, zero-login features chalte rahenge)."""
+    st = tg_service.mtproto_status()
+    if not st["has_session"] and not st["config_file"]:
+        await _safe_send_or_edit(
+            update, context,
+            "ℹ️ Koi active TG MTProto session nahi hai — logout karne ki zarurat nahi.",
+            with_nav([], back_cb="nav:app:tg"),
+            prefer_edit=False,
+        )
+        return
+    removed = await tg_service.logout_mtproto()
+    await _safe_send_or_edit(
+        update, context,
+        "🚪 <b>Telegram MTProto logout ho gaya.</b>\n"
+        + ("Session + config files delete: ✅\n" if removed else "Session files delete: —\n")
+        + "<i>Zero-login features (DP, posts, stats, search, bulk) waise hi chalte rahenge.</i>",
+        with_nav([], back_cb="nav:app:tg"),
+        prefer_edit=False,
+    )
+
+
+@safe_handler
 async def tglogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         await _start_tg_mtproto_wizard(update.effective_chat.id, context)
@@ -3553,6 +4018,10 @@ async def run_bot_and_monitor(bot_token: str) -> None:
         .connect_timeout(12.0)
         .read_timeout(35.0)
         .write_timeout(60.0)
+        # ⚡ parallel processing: pehle updates ek-ek karke chalte the (PTB default),
+        # isliye ek search ke baad doosri search wait karti thi. Ab 32 updates
+        # ek saath parallel chalenge (different users + same user ke multi-taps).
+        .concurrent_updates(32)
         .build()
     )
 
@@ -3596,6 +4065,10 @@ async def run_bot_and_monitor(bot_token: str) -> None:
     app.add_handler(CommandHandler(["tg", "telegram"], tg_command))
     app.add_handler(CommandHandler(["tgstory", "tstory"], tgstory_command))
     app.add_handler(CommandHandler(["tghighlights", "tghigh", "thigh"], tghighlights_command))
+    app.add_handler(CommandHandler(["tgstats", "tgstat"], tgstats_command))
+    app.add_handler(CommandHandler(["tgsearch", "tgfind"], tgsearch_command))
+    app.add_handler(CommandHandler(["tgbulk", "tgall"], tgbulk_command))
+    app.add_handler(CommandHandler(["tglogout"], tglogout_command))
     app.add_handler(CommandHandler("tglogin", tglogin_command))
     app.add_handler(CommandHandler(["session", "login"], session_command))
 
@@ -3614,13 +4087,13 @@ async def run_bot_and_monitor(bot_token: str) -> None:
     app.add_handler(
         CallbackQueryHandler(
             snapchat_action_callback,
-            pattern=r"^(sc_st:|sc_hl:|sc_hli:|sc_sp:|sc_hd:|sc_qr:)",
+            pattern=r"^(sc_st:|sc_hl:|sc_hli:|sc_hlall:|sc_sp:|sc_hd:|sc_qr:)",
         )
     )
     app.add_handler(
         CallbackQueryHandler(
             telegram_action_callback,
-            pattern=r"^(tg_st:|tg_pin:|tg_posts:|tg_dl:|tg_setup$)",
+            pattern=r"^(tg_st:|tg_pin:|tg_posts:|tg_dl:|tg_stats:|tg_bulk:|tg_sea:|tg_logout$|tg_setup$)",
         )
     )
     app.add_handler(
